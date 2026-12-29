@@ -36,7 +36,7 @@ import uuid
 import webbrowser
 from collections import Counter
 from http import HTTPStatus
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, unquote, urlparse
@@ -13502,6 +13502,16 @@ _STATE_PRIORITY: dict[str, int] = {
 }
 
 
+class FastLoopbackHTTPServer(ThreadingHTTPServer):
+    """ThreadingHTTPServer that skips slow socket.getfqdn() reverse-DNS lookups on loopback (macOS fix)."""
+
+    def server_bind(self) -> None:
+        super(HTTPServer, self).server_bind()
+        host, port = self.server_address[:2]
+        self.server_name = str(host or "127.0.0.1")
+        self.server_port = int(port)
+
+
 class AgentHTTPHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
@@ -19404,7 +19414,7 @@ def main() -> int:
         profile=args.stop_strata_profile,
     )
 
-    server = ThreadingHTTPServer((args.host, args.port), AgentHTTPHandler)
+    server = FastLoopbackHTTPServer((args.host, args.port), AgentHTTPHandler)
     actual_port = int(server.server_address[1])
     server.daemon_threads = True
     with _CLIENT_LOCK:

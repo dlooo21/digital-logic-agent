@@ -949,7 +949,7 @@ class TestHTTPServerIntegration(unittest.TestCase):
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
         )
-        deadline = time.time() + 10.0
+        deadline = time.time() + 15.0
         ready = False
         while time.time() < deadline:
             if cls.proc.poll() is not None:
@@ -964,7 +964,8 @@ class TestHTTPServerIntegration(unittest.TestCase):
                 time.sleep(0.15)
         if not ready:
             cls.tearDownClass()
-            raise RuntimeError("app.py failed to become ready on ephemeral port")
+            err = cls.proc.stderr.read().decode("utf-8", errors="replace") if (cls.proc and cls.proc.stderr) else ""
+            raise RuntimeError(f"app.py failed to become ready on ephemeral port (stderr={err[:300]})")
 
     @classmethod
     def tearDownClass(cls) -> None:

@@ -66,7 +66,7 @@ def _start_backend_server(auth_token: str) -> tuple[ThreadingHTTPServer, int]:
         app._CLIENT_STATE["started_at"] = time.monotonic()
         app._CLIENT_STATE["lifecycle"] = "running"
         app._CLIENT_STATE["activate_until"] = time.monotonic() + 30.0
-    server = ThreadingHTTPServer(("127.0.0.1", 0), app.AgentHTTPHandler)
+    server = app.FastLoopbackHTTPServer(("127.0.0.1", 0), app.AgentHTTPHandler)
     server.daemon_threads = True
     port = int(server.server_address[1])
     with app._CLIENT_LOCK:
