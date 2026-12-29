@@ -490,7 +490,31 @@ class _WindowsTrayController:
         _do_dispose()
 
 
+def _wait_if_install_update_in_progress() -> None:
+    """On frozen Windows launches (not spawned by the updater itself), wait if an install-dir update swap holds the mutex."""
+    if platform.system() != "Windows" or not getattr(sys, "frozen", False):
+        return
+    if str(os.environ.get("DLA_UPDATE_READY_FILE") or "").strip():
+        # Updater helper intentionally holds this mutex while verifying our startup health!
+        return
+    try:
+        mutex_name = runtime_config._install_dir_mutex_name(runtime_config.resolve_install_dir())
+        kernel32 = ctypes.windll.kernel32
+        h = kernel32.CreateMutexW(None, False, mutex_name)
+        if not h:
+            return
+        try:
+            rc = kernel32.WaitForSingleObject(h, 20000)
+            if rc in (0, 0x80):
+                kernel32.ReleaseMutex(h)
+        finally:
+            kernel32.CloseHandle(h)
+    except Exception:
+        pass
+
+
 def main() -> int:
+    _wait_if_install_update_in_progress()
     auth_token = secrets.token_urlsafe(24)
     server, port = _start_backend_server(auth_token)
     url = f"http://127.0.0.1:{port}/?token={auth_token}"
@@ -618,6 +642,13 @@ def main() -> int:
 
     def _on_loaded() -> None:
         page_loaded.set()
+        # P0-02: Only write updater startup-health marker AFTER backend + WebView2 page actually loaded!
+        ready_marker = str(os.environ.get("DLA_UPDATE_READY_FILE") or "").strip()
+        if ready_marker:
+            try:
+                Path(ready_marker).write_text(runtime_config.APP_VERSION, encoding="ascii")
+            except Exception:
+                pass
 
     def _on_closing() -> bool:
         if force_exit.is_set():

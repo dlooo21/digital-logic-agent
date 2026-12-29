@@ -12,17 +12,22 @@ from __future__ import annotations
 
 import copy
 import datetime as dt
+import hashlib
+import hmac
 import json
 import os
 import platform
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import threading
 import time
 import urllib.error
 import urllib.request
+import uuid
+import zipfile
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -88,6 +93,24 @@ STRATA_PRESETS: dict[str, dict[str, Any]] = {
 _CFG_LOCK = threading.RLock()
 _MANAGED_PROC_LOCK = threading.RLock()
 _MANAGED_STRATA_PROC: subprocess.Popen[Any] | None = None
+_UPDATE_LOCK = threading.Lock()
+_UPDATE_IN_PROGRESS = False
+
+_TRUSTED_RELEASE_DOWNLOAD_HOSTS = frozenset({
+    "github.com",
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+})
+_TRUSTED_API_AND_RELEASE_HOSTS = _TRUSTED_RELEASE_DOWNLOAD_HOSTS | frozenset({"api.github.com"})
+_WINDOWS_RESERVED_NAMES = frozenset({
+    "con", "prn", "aux", "nul",
+    *(f"com{i}" for i in range(1, 10)),
+    *(f"lpt{i}" for i in range(1, 10)),
+})
+_MAX_UPDATE_ARCHIVE_BYTES = 200 * 1024 * 1024
+_MAX_UPDATE_EXTRACT_BYTES = 400 * 1024 * 1024
+_MAX_UPDATE_EXTRACT_FILES = 8000
+_MAX_API_METADATA_BYTES = 2 * 1024 * 1024
 
 
 def is_desktop_runtime() -> bool:
@@ -103,10 +126,15 @@ def resolve_app_dir() -> Path:
     return Path(__file__).resolve().parent
 
 
-def resolve_install_dir() -> Path:
+def resolve_install_dir_raw() -> Path:
+    """Return raw (un-resolved) install directory so symlink/junction checks see the real path before resolve()."""
     if getattr(sys, "frozen", False):
-        return Path(sys.executable).resolve().parent
-    return Path(__file__).resolve().parent
+        return Path(sys.executable).parent
+    return Path(__file__).parent
+
+
+def resolve_install_dir() -> Path:
+    return resolve_install_dir_raw().resolve()
 
 
 def _candidate_install_roots(install_dir: Path | None = None) -> list[Path]:
@@ -628,16 +656,26 @@ def check_stable_update(
     )
     checked_at = dt.datetime.now().isoformat(timespec="seconds")
     try:
-        import ssl
-        for env_k in ("SSL_CERT_FILE", "SSL_CERT_DIR"):
-            v = os.environ.get(env_k)
-            if v and not os.path.exists(v):
-                os.environ.pop(env_k, None)
-        ssl_ctx = ssl.create_default_context()
-        # Respect system proxy for external GitHub HTTPS requests
-        opener = urllib.request.build_opener(urllib.request.HTTPSHandler(context=ssl_ctx))
+        opener = _safe_https_opener()
         with opener.open(req, timeout=timeout) as resp:
-            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+            if not _validate_final_download_url(resp.geturl(), allow_api=True):
+                return {
+                    "ok": False,
+                    "current_version": current_version,
+                    "checked_at": checked_at,
+                    "repo": repo,
+                    "error": "更新检查被重定向至非受信任域名，已中止。",
+                }
+            raw_meta = resp.read(_MAX_API_METADATA_BYTES + 1)
+            if len(raw_meta) > _MAX_API_METADATA_BYTES:
+                return {
+                    "ok": False,
+                    "current_version": current_version,
+                    "checked_at": checked_at,
+                    "repo": repo,
+                    "error": "Release 元数据体积超过安全上限。",
+                }
+            data = json.loads(raw_meta.decode("utf-8", errors="replace"))
     except urllib.error.HTTPError as exc:
         if exc.code == 404:
             return {
@@ -675,6 +713,7 @@ def check_stable_update(
     sys_name = platform.system().lower()
     assets_out: list[dict[str, Any]] = []
     recommended_asset: dict[str, Any] | None = None
+    self_update_asset: dict[str, Any] | None = None
     for a in (data.get("assets") or []):
         if not isinstance(a, dict):
             continue
@@ -689,15 +728,29 @@ def check_stable_update(
         al = aname.lower()
         if sys_name == "windows" and (al.endswith(".exe") or ("win" in al and al.endswith(".zip"))):
             recommended_asset = recommended_asset or item
+            if "win" in al and al.endswith(".zip"):
+                self_update_asset = self_update_asset or item
         elif sys_name == "darwin" and (al.endswith(".dmg") or ("mac" in al and al.endswith(".zip"))):
             recommended_asset = recommended_asset or item
+            if al.endswith(".dmg"):
+                self_update_asset = self_update_asset or item
 
+    self_upd = _can_self_update()
+    can_auto = bool(
+        self_upd["supported"]
+        and has_update
+        and repo == DEFAULT_UPDATE_REPO
+        and self_update_asset is not None
+    )
     return {
         "ok": True,
         "current_version": current_version,
         "latest_version": tag.lstrip("vV") or current_version,
         "tag_name": tag,
         "has_update": has_update,
+        "can_self_update": can_auto,
+        "self_update_mode": self_upd["mode"] if can_auto else "none",
+        "self_update_asset": self_update_asset,
         "checked_at": checked_at,
         "repo": repo,
         "release_name": str(data.get("name") or tag),
@@ -705,7 +758,7 @@ def check_stable_update(
         "published_at": str(data.get("published_at") or ""),
         "notes": str(data.get("body") or "")[:2000],
         "recommended_asset": recommended_asset,
-        "assets": assets_out[:12],
+        "assets": assets_out,
         "status": "update_available" if has_update else "up_to_date",
         "message": (
             f"发现新稳定版本 {tag}（当前 v{current_version}）"
@@ -713,6 +766,720 @@ def check_stable_update(
             else f"当前已是最新稳定版（v{current_version}）"
         ),
     }
+
+
+class _TrustedGitHubRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Enforce per-hop HTTPS + trusted GitHub hostname allowlist BEFORE following any redirect."""
+
+    def __init__(self, *, allow_api: bool = False) -> None:
+        super().__init__()
+        self._allow_api = allow_api
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not _validate_final_download_url(newurl, allow_api=self._allow_api):
+            raise urllib.error.URLError(f"Blocked untrusted redirect target: {newurl}")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _safe_https_opener(*, allow_api: bool = True) -> urllib.request.OpenerDirector:
+    import ssl
+
+    for env_k in ("SSL_CERT_FILE", "SSL_CERT_DIR"):
+        v = os.environ.get(env_k)
+        if v and not os.path.exists(v):
+            os.environ.pop(env_k, None)
+    ssl_ctx = ssl.create_default_context()
+    return urllib.request.build_opener(
+        urllib.request.HTTPSHandler(context=ssl_ctx),
+        _TrustedGitHubRedirectHandler(allow_api=allow_api),
+    )
+
+
+def _can_self_update(*, _frozen_override: bool | None = None) -> dict[str, Any]:
+    is_frozen = _frozen_override if _frozen_override is not None else bool(getattr(sys, "frozen", False))
+    sys_name = platform.system()
+    if not is_frozen:
+        return {"supported": False, "mode": "none"}
+    if sys_name == "Windows":
+        return {"supported": True, "mode": "windows_inplace"}
+    if sys_name == "Darwin":
+        return {"supported": True, "mode": "macos_dmg"}
+    return {"supported": False, "mode": "none"}
+
+
+def _validate_trusted_release_url(url: str, repo: str = DEFAULT_UPDATE_REPO) -> bool:
+    try:
+        parsed = urlparse(str(url or "").strip())
+        if parsed.scheme != "https":
+            return False
+        if (parsed.hostname or "").lower() != "github.com":
+            return False
+        if parsed.port not in (None, 443):
+            return False
+        expected_prefix = f"/{repo}/releases/download/"
+        return parsed.path.startswith(expected_prefix) and ".." not in parsed.path
+    except Exception:
+        return False
+
+
+def _validate_final_download_url(url: str, *, allow_api: bool = False) -> bool:
+    try:
+        parsed = urlparse(str(url or "").strip())
+        if parsed.scheme != "https":
+            return False
+        if parsed.port not in (None, 443):
+            return False
+        allowed = _TRUSTED_API_AND_RELEASE_HOSTS if allow_api else _TRUSTED_RELEASE_DOWNLOAD_HOSTS
+        return (parsed.hostname or "").lower() in allowed
+    except Exception:
+        return False
+
+
+def _parse_sha256sums(text: str, filename: str) -> tuple[str, str]:
+    """Parse SHA256SUMS.txt strictly; rejects duplicate/ambiguous matches."""
+    want = Path(str(filename or "")).name
+    if not want:
+        return "", "目标文件名为空"
+    matches: list[str] = []
+    for raw_line in str(text or "").splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        m = re.match(r"^([0-9a-fA-F]{64})\s+\*?(.+)$", line)
+        if not m:
+            continue
+        cand_name = m.group(2).strip().lstrip("./")
+        if Path(cand_name).name == want:
+            matches.append(m.group(1).lower())
+    if not matches:
+        return "", f"SHA256SUMS.txt 中缺少 {want} 的校验记录"
+    if len(set(matches)) > 1 or len(matches) > 1:
+        return "", f"SHA256SUMS.txt 中存在重复的 {want} 条目，已拒绝更新"
+    return matches[0], ""
+
+
+def _extract_asset_sha256(
+    asset: dict[str, Any],
+    all_assets: list[dict[str, Any]],
+    *,
+    repo: str = DEFAULT_UPDATE_REPO,
+    timeout: float = 20.0,
+) -> tuple[str, str]:
+    """Strict non-downgrading SHA-256 verification: every present source MUST be valid and consistent."""
+    digest_hex = ""
+    raw_dig = str(asset.get("digest") or "").strip()
+    if raw_dig:
+        m_dig = re.fullmatch(r"sha256:([0-9a-fA-F]{64})", raw_dig)
+        if not m_dig:
+            return "", "GitHub Release digest 字段格式异常，已拒绝降级更新"
+        digest_hex = m_dig.group(1).lower()
+
+    sums_hex = ""
+    sums_asset = next(
+        (a for a in all_assets if isinstance(a, dict) and str(a.get("name") or "") == "SHA256SUMS.txt"),
+        None,
+    )
+    if sums_asset is not None:
+        sums_url = str(sums_asset.get("download_url") or "")
+        if not _validate_trusted_release_url(sums_url, repo):
+            return "", "SHA256SUMS.txt 下载地址未通过可信源校验"
+        try:
+            req = urllib.request.Request(
+                sums_url,
+                headers={"User-Agent": f"DigitalLogicAgent/{APP_VERSION}"},
+                method="GET",
+            )
+            opener = _safe_https_opener(allow_api=False)
+            with opener.open(req, timeout=timeout) as resp:
+                if not _validate_final_download_url(resp.geturl(), allow_api=False):
+                    return "", "SHA256SUMS.txt 重定向目标不在可信域名白名单内"
+                raw_bytes = resp.read(256 * 1024 + 1)
+                if len(raw_bytes) > 256 * 1024:
+                    return "", "SHA256SUMS.txt 文件体积异常"
+                sums_hex, parse_err = _parse_sha256sums(
+                    raw_bytes.decode("utf-8", errors="replace"),
+                    str(asset.get("name") or ""),
+                )
+                if parse_err:
+                    return "", parse_err
+        except Exception as exc:
+            return "", f"下载 SHA256SUMS.txt 失败：{exc}"
+
+    if digest_hex and sums_hex and not hmac.compare_digest(digest_hex, sums_hex):
+        return "", "安全校验失败：SHA256SUMS.txt 与 GitHub Release 摘要不一致"
+    chosen = sums_hex or digest_hex
+    if not chosen:
+        return "", "该版本缺少可验证的 SHA-256 校验值，已拒绝自动更新"
+    return chosen, ""
+
+
+def _download_verified_file(
+    url: str,
+    dest: Path,
+    expected_sha256: str,
+    *,
+    repo: str = DEFAULT_UPDATE_REPO,
+    max_bytes: int = _MAX_UPDATE_ARCHIVE_BYTES,
+    timeout: float = 120.0,
+    total_budget_s: float = 300.0,
+) -> tuple[bool, str]:
+    if not _validate_trusted_release_url(url, repo):
+        return False, "下载地址不在受信任的官方 Release 域名与仓库路径内"
+    if not re.fullmatch(r"[0-9a-f]{64}", str(expected_sha256 or "").lower()):
+        return False, "期望 SHA-256 格式无效"
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    req = urllib.request.Request(
+        url,
+        headers={"User-Agent": f"DigitalLogicAgent/{APP_VERSION}"},
+        method="GET",
+    )
+    hasher = hashlib.sha256()
+    total = 0
+    deadline = time.monotonic() + max(15.0, float(total_budget_s))
+    try:
+        opener = _safe_https_opener(allow_api=False)
+        with opener.open(req, timeout=timeout) as resp:
+            if not _validate_final_download_url(resp.geturl(), allow_api=False):
+                return False, "下载重定向目标不在可信 GitHub 域名白名单内"
+            with open(dest, "wb") as out_f:
+                while True:
+                    if time.monotonic() > deadline:
+                        raise TimeoutError("更新包总下载时间超过安全上限")
+                    chunk = resp.read(65536)
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if total > max_bytes:
+                        raise ValueError("下载包体积超过安全上限")
+                    hasher.update(chunk)
+                    out_f.write(chunk)
+    except Exception as exc:
+        try:
+            if dest.exists():
+                dest.unlink()
+        except OSError:
+            pass
+        return False, f"下载更新包失败：{exc}"
+
+    actual = hasher.hexdigest().lower()
+    if not hmac.compare_digest(actual, expected_sha256.lower()):
+        try:
+            if dest.exists():
+                dest.unlink()
+        except OSError:
+            pass
+        return False, "更新包 SHA-256 校验不通过，已删除损坏文件并中止更新"
+    return True, ""
+
+
+def _safe_extract_windows_zip(zip_path: Path, extract_dir: Path) -> tuple[bool, str]:
+    """Safely extract Windows desktop zip with Zip-Slip, symlink, Windows-name, collision & actual-byte guards."""
+    extract_root = extract_dir.resolve()
+    extract_root.mkdir(parents=True, exist_ok=True)
+    skip_names = {"desktop_config.json", "settings.json", ".strata_lease.json"}
+    seen_files_ci: set[str] = set()
+    seen_dirs_ci: set[str] = set()
+    total_written = 0
+    try:
+        with zipfile.ZipFile(zip_path, "r") as zf:
+            infos = zf.infolist()
+            if len(infos) > _MAX_UPDATE_EXTRACT_FILES:
+                return False, "更新包文件数量超过安全上限"
+            for info in infos:
+                raw_name = info.filename.replace("\\", "/")
+                if not raw_name or raw_name.startswith("/") or ":" in raw_name:
+                    return False, f"更新包含非法路径：{info.filename}"
+                parts = [p for p in raw_name.split("/") if p not in ("", ".")]
+                if not parts:
+                    continue
+                for seg in parts:
+                    if seg == ".." or seg.endswith(" ") or seg.endswith("."):
+                        return False, f"更新包含非法 Windows 路径段：{info.filename}"
+                    stem = seg.split(".", 1)[0].lower()
+                    if stem in _WINDOWS_RESERVED_NAMES:
+                        return False, f"更新包含 Windows 保留设备名：{info.filename}"
+                mode = (info.external_attr >> 16) & 0xFFFF
+                if stat.S_ISLNK(mode):
+                    return False, f"更新包不允许包含符号链接：{info.filename}"
+                rel_ci = "/".join(p.lower() for p in parts)
+                if info.is_dir():
+                    if rel_ci in seen_files_ci:
+                        return False, f"更新包存在文件与目录路径冲突：{info.filename}"
+                    seen_dirs_ci.add(rel_ci)
+                    continue
+                if parts[-1].lower() in skip_names:
+                    continue
+                if rel_ci in seen_files_ci or rel_ci in seen_dirs_ci:
+                    return False, f"更新包存在重复或大小写冲突路径：{info.filename}"
+                for k in range(1, len(parts)):
+                    anc_ci = "/".join(p.lower() for p in parts[:k])
+                    if anc_ci in seen_files_ci:
+                        return False, f"更新包存在文件与父目录冲突：{info.filename}"
+                    seen_dirs_ci.add(anc_ci)
+                seen_files_ci.add(rel_ci)
+                target = (extract_root / Path(*parts)).resolve()
+                if not target.is_relative_to(extract_root):
+                    return False, f"更新包路径越界：{info.filename}"
+                target.parent.mkdir(parents=True, exist_ok=True)
+                with zf.open(info, "r") as src_f, open(target, "wb") as dst_f:
+                    while True:
+                        buf = src_f.read(65536)
+                        if not buf:
+                            break
+                        total_written += len(buf)
+                        if total_written > _MAX_UPDATE_EXTRACT_BYTES:
+                            return False, "更新包实际解压体积超过安全上限"
+                        dst_f.write(buf)
+    except zipfile.BadZipFile:
+        return False, "更新包不是有效的 ZIP 压缩文件"
+    except Exception as exc:
+        return False, f"解压更新包失败：{exc}"
+
+    exe_ok = (extract_root / "DigitalLogicAgent.exe").is_file() and (extract_root / "DigitalLogicAgent.exe").stat().st_size > 0
+    internal_ok = (extract_root / "_internal").is_dir()
+    if not (exe_ok and internal_ok):
+        return False, "更新包结构不完整（缺少 DigitalLogicAgent.exe 或 _internal 目录）"
+    return True, ""
+
+
+def _install_dir_mutex_name(install_dir: Path) -> str:
+    norm = str(install_dir.resolve()).lower()
+    digest = hashlib.sha256(norm.encode("utf-8")).hexdigest()[:12]
+    return f"Local\\DigitalLogicAgentUpdate_{digest}"
+
+
+_WINDOWS_UPDATER_PS1 = "\r\n".join([
+    "param(",
+    "    [Parameter(Mandatory=$true)][int]$TargetPid,",
+    "    [Parameter(Mandatory=$true)][string]$InstallDir,",
+    "    [Parameter(Mandatory=$true)][string]$PayloadDir,",
+    "    [Parameter(Mandatory=$true)][string]$StagingRoot,",
+    "    [Parameter(Mandatory=$true)][string]$ErrorLogPath,",
+    "    [Parameter(Mandatory=$true)][string]$MutexName,",
+    "    [Parameter(Mandatory=$true)][string]$ExpectedVersion,",
+    "    [string]$ExeName = 'DigitalLogicAgent.exe',",
+    "    [int]$ExitWaitSeconds = 90,",
+    "    [int]$HealthWaitSeconds = 25",
+    ")",
+    "$ErrorActionPreference = 'Stop'",
+    "$doneFlag = Join-Path $StagingRoot 'helper_done.flag'",
+    "$readyFile = Join-Path $StagingRoot 'new_version_ready.flag'",
+    "$mutex = $null",
+    "$hasMutex = $false",
+    "function Write-ErrLog([string]$Msg) {",
+    "    try { Set-Content -LiteralPath $ErrorLogPath -Value $Msg -Encoding utf8 } catch {}",
+    "}",
+    "function Mark-Done([string]$Status) {",
+    "    try { Set-Content -LiteralPath $doneFlag -Value $Status -Encoding ascii } catch {}",
+    "}",
+    "try {",
+    "    $mutex = New-Object System.Threading.Mutex($false, $MutexName)",
+    "    try {",
+    "        $hasMutex = $mutex.WaitOne(15000)",
+    "    } catch [System.Threading.AbandonedMutexException] {",
+    "        $hasMutex = $true",
+    "    }",
+    "    if (-not $hasMutex) {",
+    "        Write-ErrLog 'Update aborted: another update helper holds the install-directory mutex.'",
+    "        Mark-Done 'busy'",
+    "        exit 1",
+    "    }",
+    "    $deadline = (Get-Date).AddSeconds([Math]::Max(5, $ExitWaitSeconds))",
+    "    while ((Get-Date) -lt $deadline) {",
+    "        if (-not (Get-Process -Id $TargetPid -ErrorAction SilentlyContinue)) { break }",
+    "        Start-Sleep -Milliseconds 300",
+    "    }",
+    "    if (Get-Process -Id $TargetPid -ErrorAction SilentlyContinue) {",
+    "        Write-ErrLog ('Update aborted: previous process did not exit within ' + $ExitWaitSeconds + 's.')",
+    "        Mark-Done 'timeout_exit'",
+    "        exit 1",
+    "    }",
+    "    Start-Sleep -Milliseconds 400",
+    "    $targetExeFull = [System.IO.Path]::GetFullPath((Join-Path $InstallDir $ExeName))",
+    "    try {",
+    "        $otherProcs = Get-CimInstance Win32_Process -ErrorAction Stop | Where-Object { $_.ExecutablePath -and ([System.IO.Path]::GetFullPath($_.ExecutablePath).Equals($targetExeFull, [System.StringComparison]::OrdinalIgnoreCase)) }",
+    "    } catch {",
+    "        Write-ErrLog ('Update aborted: failed to enumerate running processes safely: ' + $_.Exception.Message)",
+    "        Mark-Done 'proc_enum_failed'",
+    "        exit 1",
+    "    }",
+    "    if ($otherProcs) {",
+    "        Write-ErrLog 'Update aborted: another instance from the same install directory is still running.'",
+    "        Mark-Done 'other_instance_running'",
+    "        exit 1",
+    "    }",
+    "    $backupDir = Join-Path $StagingRoot 'backup_prev'",
+    "    New-Item -ItemType Directory -Path $backupDir -Force | Out-Null",
+    "    $movedOld = New-Object System.Collections.Generic.List[string]",
+    "    $movedNew = New-Object System.Collections.Generic.List[string]",
+    "    function Move-WithRetry([string]$Src, [string]$Dst) {",
+    "        for ($i = 0; $i -lt 25; $i++) {",
+    "            try {",
+    "                Move-Item -LiteralPath $Src -Destination $Dst -Force",
+    "                return",
+    "            } catch {",
+    "                if ($i -eq 24) { throw }",
+    "                Start-Sleep -Milliseconds 400",
+    "            }",
+    "        }",
+    "    }",
+    "    $newProc = $null",
+    "    try {",
+    "        foreach ($name in @($ExeName, '_internal')) {",
+    "            $oldPath = Join-Path $InstallDir $name",
+    "            if (Test-Path -LiteralPath $oldPath) {",
+    "                Move-WithRetry $oldPath (Join-Path $backupDir $name)",
+    "                $movedOld.Add($name)",
+    "            }",
+    "        }",
+    "        foreach ($name in @($ExeName, '_internal')) {",
+    "            $newPath = Join-Path $PayloadDir $name",
+    "            Move-WithRetry $newPath (Join-Path $InstallDir $name)",
+    "            $movedNew.Add($name)",
+    "        }",
+    "        if (Test-Path -LiteralPath $readyFile) { Remove-Item -LiteralPath $readyFile -Force }",
+    "        $env:PYINSTALLER_RESET_ENVIRONMENT = '1'",
+    "        $env:DLA_UPDATE_READY_FILE = $readyFile",
+    "        $newProc = Start-Process -FilePath $targetExeFull -WorkingDirectory $InstallDir -PassThru",
+    "        $healthDeadline = (Get-Date).AddSeconds([Math]::Max(3, $HealthWaitSeconds))",
+    "        $healthy = $false",
+    "        while ((Get-Date) -lt $healthDeadline) {",
+    "            $newProc.Refresh()",
+    "            if ($newProc.HasExited) { break }",
+    "            if (Test-Path -LiteralPath $readyFile) {",
+    "                $gotVer = (Get-Content -LiteralPath $readyFile -Raw -ErrorAction SilentlyContinue)",
+    "                if ($gotVer -and $gotVer.Trim() -eq $ExpectedVersion) {",
+    "                    Start-Sleep -Seconds 1",
+    "                    $newProc.Refresh()",
+    "                    if (-not $newProc.HasExited) { $healthy = $true }",
+    "                    break",
+    "                }",
+    "            }",
+    "            Start-Sleep -Milliseconds 250",
+    "        }",
+    "        if (-not $healthy) {",
+    "            if ($newProc -and -not $newProc.HasExited) {",
+    "                try { $newProc.Kill(); $newProc.WaitForExit(5000) | Out-Null } catch {}",
+    "            }",
+    "            throw ('New version failed startup health check (expected live process + ready marker ' + $ExpectedVersion + ').')",
+    "        }",
+    "    } catch {",
+    "        $errMsg = $_.Exception.Message",
+    "        $rollbackFailures = New-Object System.Collections.Generic.List[string]",
+    "        $failedRemove = New-Object System.Collections.Generic.HashSet[string]([System.StringComparer]::OrdinalIgnoreCase)",
+    "        foreach ($name in $movedNew) {",
+    "            $cur = Join-Path $InstallDir $name",
+    "            if (Test-Path -LiteralPath $cur) {",
+    "                try { Remove-Item -LiteralPath $cur -Recurse -Force } catch { $rollbackFailures.Add('remove ' + $name + ': ' + $_.Exception.Message); [void]$failedRemove.Add($name) }",
+    "            }",
+    "        }",
+    "        foreach ($name in $movedOld) {",
+    "            if ($failedRemove.Contains($name)) { continue }",
+    "            $bak = Join-Path $backupDir $name",
+    "            $dst = Join-Path $InstallDir $name",
+    "            if (-not (Test-Path -LiteralPath $bak)) {",
+    "                $rollbackFailures.Add('backup missing for ' + $name)",
+    "                continue",
+    "            }",
+    "            if (Test-Path -LiteralPath $dst) {",
+    "                $rollbackFailures.Add('destination still occupied before restore: ' + $name)",
+    "                continue",
+    "            }",
+    "            try { Move-WithRetry $bak $dst } catch { $rollbackFailures.Add('restore ' + $name + ': ' + $_.Exception.Message) }",
+    "            if (-not (Test-Path -LiteralPath $dst)) { $rollbackFailures.Add('missing after restore: ' + $name) }",
+    "        }",
+    "        if ($rollbackFailures.Count -gt 0) {",
+    "            Write-ErrLog ('Update failed (' + $errMsg + '); ROLLBACK INCOMPLETE (backup kept at ' + $backupDir + '): ' + ($rollbackFailures -join '; '))",
+    "            Mark-Done 'rollback_incomplete'",
+    "            exit 2",
+    "        }",
+    "        Write-ErrLog ('Update failed and verified rollback succeeded: ' + $errMsg)",
+    "        Mark-Done 'rolled_back'",
+    "        Remove-Item Env:DLA_UPDATE_READY_FILE -ErrorAction SilentlyContinue",
+    "        if (Test-Path -LiteralPath $targetExeFull) { Start-Process -FilePath $targetExeFull -WorkingDirectory $InstallDir }",
+    "        exit 1",
+    "    }",
+    "    Mark-Done 'ok'",
+    "    Remove-Item -LiteralPath $StagingRoot -Recurse -Force -ErrorAction SilentlyContinue",
+    "} finally {",
+    "    if ($hasMutex -and $mutex) { try { $mutex.ReleaseMutex() } catch {} }",
+    "    if ($mutex) { try { $mutex.Dispose() } catch {} }",
+    "}",
+    "",
+])
+
+
+def _find_windows_powershell() -> str:
+    sys_root = os.environ.get("SystemRoot") or r"C:\Windows"
+    win_ps = Path(sys_root) / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe"
+    if win_ps.is_file():
+        return str(win_ps)
+    found = shutil.which("pwsh") or shutil.which("powershell")
+    return found or "powershell.exe"
+
+
+def _is_reparse_or_symlink(path: Path) -> bool:
+    try:
+        if path.is_symlink():
+            return True
+        is_junc = getattr(path, "is_junction", None)
+        if callable(is_junc) and is_junc():
+            return True
+    except OSError:
+        return True
+    return False
+
+
+def apply_stable_update(
+    *,
+    current_version: str = APP_VERSION,
+    expected_tag: str = "",
+    user_base_dir: Path | None = None,
+    install_dir: Path | None = None,
+    exit_callback=None,
+    on_unlock=None,
+    _frozen_override: bool | None = None,
+) -> dict[str, Any]:
+    """Download, strictly SHA-256 verify, and apply the latest stable Release from DEFAULT_UPDATE_REPO.
+
+    Security & recovery invariants:
+      - Always pinned to DEFAULT_UPDATE_REPO (never accepts custom URLs or tampered settings.updates.repo).
+      - Only runs in frozen standalone desktop builds (never overwrites source checkouts).
+      - Fails closed on untrusted redirects, missing/ambiguous/mismatched SHA-256, Zip-Slip, or symlinks.
+      - On Windows: stages on the SAME volume as install_dir, guards with an install-dir named mutex,
+        verifies new-version startup health before removing backup, preserves desktop_config.json and
+        user data, and tracks movedOld/movedNew separately for non-destructive rollback.
+    """
+    global _UPDATE_IN_PROGRESS
+    self_upd = _can_self_update(_frozen_override=_frozen_override)
+    if not self_upd["supported"]:
+        return {"ok": False, "code": "UNSUPPORTED_ENV", "error": "当前为源码或非受支持环境，仅打包后的独立桌面客户端支持一键更新"}
+
+    with _UPDATE_LOCK:
+        if _UPDATE_IN_PROGRESS:
+            return {"ok": False, "code": "UPDATE_IN_PROGRESS", "error": "已有更新任务正在进行中，请稍候"}
+        _UPDATE_IN_PROGRESS = True
+
+    staging_root: Path | None = None
+    keep_staging_for_helper = False
+    try:
+        # Always query hardcoded DEFAULT_UPDATE_REPO (prevent settings tampering hijack!)
+        info = check_stable_update(current_version=current_version, repo=DEFAULT_UPDATE_REPO, timeout=12.0)
+        if not info.get("ok"):
+            return {"ok": False, "code": "CHECK_FAILED", "error": str(info.get("error") or "检查更新失败")}
+        if not info.get("has_update"):
+            return {"ok": False, "code": "UP_TO_DATE", "error": str(info.get("message") or "当前已是最新稳定版")}
+        if not str(expected_tag or "").strip():
+            return {"ok": False, "code": "MISSING_EXPECTED_TAG", "error": "缺少用户确认的目标版本号 expected_tag，请先检查更新后重试"}
+        if str(info.get("tag_name") or "").strip() != str(expected_tag).strip():
+            return {
+                "ok": False,
+                "code": "VERSION_CHANGED",
+                "error": f"远端最新版本已变更为 {info.get('tag_name')}（与确认版本 {expected_tag} 不一致），请重新检查更新后确认",
+            }
+        asset = info.get("self_update_asset")
+        if not isinstance(asset, dict) or not asset.get("download_url"):
+            return {"ok": False, "code": "NO_SELF_UPDATE_ASSET", "error": "最新版本暂未提供支持一键更新的安装包"}
+
+        expected_sha256, sha_err = _extract_asset_sha256(
+            asset,
+            list(info.get("assets") or []),
+            repo=DEFAULT_UPDATE_REPO,
+        )
+        if sha_err or not expected_sha256:
+            return {"ok": False, "code": "SHA256_FAILED", "error": sha_err or "无法获取有效 SHA-256 校验值"}
+
+        ubd = (user_base_dir or resolve_user_base_dir()).resolve()
+        asset_name = Path(str(asset["name"])).name
+
+        if self_upd["mode"] == "windows_inplace":
+            raw_install = install_dir if install_dir is not None else resolve_install_dir_raw()
+            if (
+                _is_reparse_or_symlink(raw_install)
+                or _is_reparse_or_symlink(raw_install / "_internal")
+                or _is_reparse_or_symlink(raw_install / "DigitalLogicAgent.exe")
+            ):
+                return {"ok": False, "code": "UNSAFE_INSTALL_DIR", "error": "安装目录或其运行库包含符号链接/联接点，已拒绝自动覆盖"}
+            target_install = raw_install.resolve()
+            if not (target_install / "DigitalLogicAgent.exe").is_file():
+                return {"ok": False, "code": "INSTALL_DIR_NOT_FOUND", "error": "无法定位当前桌面安装目录，请改用手动下载更新"}
+            # Ensure user data dir is NOT inside _internal (which gets replaced!)
+            try:
+                if ubd.is_relative_to(target_install / "_internal"):
+                    return {"ok": False, "code": "UNSAFE_DATA_LAYOUT", "error": "用户数据目录位于 _internal 内部，已拒绝自动更新以防数据丢失"}
+            except Exception:
+                pass
+            if not asset_name.lower().endswith(".zip"):
+                return {"ok": False, "code": "UNSUPPORTED_ASSET", "error": f"当前自动更新仅支持 Windows ZIP 发行包（收到 {asset_name}）"}
+
+            # Stage on the SAME volume inside target_install so Move-Item is atomic & never fails cross-drive (P0-01!)
+            staging_root = target_install / f".dla_update_staging_{uuid.uuid4().hex[:8]}"
+            try:
+                staging_root.mkdir(parents=True, exist_ok=False)
+            except OSError:
+                staging_root = None
+                return {"ok": False, "code": "INSTALL_DIR_READONLY", "error": "当前安装目录无写入权限（例如 Program Files），请手动下载覆盖或移至用户目录"}
+
+            archive_path = staging_root / asset_name
+            ok_dl, dl_err = _download_verified_file(
+                str(asset["download_url"]),
+                archive_path,
+                expected_sha256,
+                repo=DEFAULT_UPDATE_REPO,
+            )
+            if not ok_dl:
+                return {"ok": False, "code": "DOWNLOAD_FAILED", "error": dl_err}
+
+            payload_dir = staging_root / "payload"
+            ok_ex, ex_err = _safe_extract_windows_zip(archive_path, payload_dir)
+            if not ok_ex:
+                return {"ok": False, "code": "EXTRACT_FAILED", "error": ex_err}
+
+            ps1_path = staging_root / "apply_update.ps1"
+            ps1_path.write_bytes(_WINDOWS_UPDATER_PS1.encode("ascii"))
+            err_log_path = ubd / "update_error.log"
+            err_log_path.parent.mkdir(parents=True, exist_ok=True)
+            mutex_name = _install_dir_mutex_name(target_install)
+            ps_exe = _find_windows_powershell()
+            cmd = [
+                ps_exe,
+                "-NoProfile",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-WindowStyle",
+                "Hidden",
+                "-File",
+                str(ps1_path),
+                "-TargetPid",
+                str(os.getpid()),
+                "-InstallDir",
+                str(target_install),
+                "-PayloadDir",
+                str(payload_dir),
+                "-StagingRoot",
+                str(staging_root),
+                "-ErrorLogPath",
+                str(err_log_path),
+                "-MutexName",
+                mutex_name,
+                "-ExpectedVersion",
+                str(info["latest_version"]),
+                "-ExeName",
+                "DigitalLogicAgent.exe",
+            ]
+            creationflags = (
+                getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+                | getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
+                | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+            )
+            helper_proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=creationflags,
+                close_fds=True,
+            )
+            keep_staging_for_helper = True
+
+            # P0-04: Wait indefinitely for helper process termination so _UPDATE_IN_PROGRESS NEVER locks permanently!
+            st_ref = staging_root
+
+            def _watch_helper_exit() -> None:
+                try:
+                    helper_proc.wait()
+                except Exception:
+                    pass
+                try:
+                    if st_ref.exists() and not (st_ref / "backup_prev").exists():
+                        shutil.rmtree(st_ref, ignore_errors=True)
+                except Exception:
+                    pass
+                with _UPDATE_LOCK:
+                    global _UPDATE_IN_PROGRESS
+                    _UPDATE_IN_PROGRESS = False
+                if callable(on_unlock):
+                    try:
+                        on_unlock()
+                    except Exception:
+                        pass
+
+            threading.Thread(target=_watch_helper_exit, name="dla-update-helper-watch", daemon=True).start()
+            if callable(exit_callback):
+                threading.Timer(0.15, exit_callback).start()
+            return {
+                "ok": True,
+                "mode": "windows_inplace",
+                "restarting": True,
+                "target_version": info["latest_version"],
+                "sha256": expected_sha256,
+                "message": f"已完成 v{info['latest_version']} 下载与 SHA-256 校验，正在退出并自动替换重启（不会影响你的历史记录与本地模型配置）...",
+            }
+
+        if self_upd["mode"] == "macos_dmg":
+            if not asset_name.lower().endswith(".dmg"):
+                return {"ok": False, "code": "UNSUPPORTED_ASSET", "error": f"当前 macOS 引导更新仅支持 DMG 镜像（收到 {asset_name}）"}
+            staging_root = ubd / ".update_staging" / f"upd_{uuid.uuid4().hex[:8]}"
+            staging_root.mkdir(parents=True, exist_ok=True)
+            archive_path = staging_root / asset_name
+            ok_dl, dl_err = _download_verified_file(
+                str(asset["download_url"]),
+                archive_path,
+                expected_sha256,
+                repo=DEFAULT_UPDATE_REPO,
+            )
+            if not ok_dl:
+                return {"ok": False, "code": "DOWNLOAD_FAILED", "error": dl_err}
+            dl_dir = Path.home() / "Downloads"
+            dl_dir.mkdir(parents=True, exist_ok=True)
+            tag_safe = re.sub(r"[^A-Za-z0-9._-]", "_", str(info.get("tag_name") or info["latest_version"]))
+            final_dmg = dl_dir / f"DigitalLogicAgent-{tag_safe}.dmg"
+            idx = 1
+            while final_dmg.exists():
+                final_dmg = dl_dir / f"DigitalLogicAgent-{tag_safe}-{idx}.dmg"
+                idx += 1
+            shutil.move(str(archive_path), str(final_dmg))
+            opened_ok = False
+            try:
+                op_res = subprocess.run(
+                    ["open", str(final_dmg)],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=10,
+                )
+                opened_ok = op_res.returncode == 0
+            except Exception:
+                opened_ok = False
+            return {
+                "ok": True,
+                "mode": "macos_dmg",
+                "restarting": False,
+                "opened": opened_ok,
+                "target_version": info["latest_version"],
+                "sha256": expected_sha256,
+                "saved_path": str(final_dmg),
+                "message": (
+                    f"已完成 v{info['latest_version']} SHA-256 校验并请求系统打开镜像（{final_dmg.name}），请拖入 Applications 完成升级。"
+                    if opened_ok
+                    else f"已完成 v{info['latest_version']} SHA-256 校验并保存至 {final_dmg}，请手动双击打开安装。"
+                ),
+            }
+
+        return {"ok": False, "code": "UNSUPPORTED_ENV", "error": "当前系统不支持自动更新"}
+    except Exception as exc:
+        return {"ok": False, "code": "INTERNAL_ERROR", "error": f"自动更新异常：{exc}"}
+    finally:
+        if staging_root is not None and not keep_staging_for_helper:
+            shutil.rmtree(staging_root, ignore_errors=True)
+        if not keep_staging_for_helper:
+            with _UPDATE_LOCK:
+                _UPDATE_IN_PROGRESS = False
+            if callable(on_unlock):
+                try:
+                    on_unlock()
+                except Exception:
+                    pass
 
 
 def _set_cli_flag(args_list: list[str], flag: str, value: str) -> list[str]:

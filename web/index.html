@@ -1998,6 +1998,7 @@
     }
 
     .modal-backdrop.open { display: flex; }
+    #confirmModal, #renameModal, #closeConfirmModal { z-index: 80; }
 
     .modal {
       width: min(980px, 96vw);
@@ -3308,8 +3309,13 @@
     };
   }
 
+  let updateApplyInFlight = false;
   if ($("checkUpdateBtn")) {
     $("checkUpdateBtn").onclick = async () => {
+      if (updateApplyInFlight) {
+        showToast("正在下载并应用更新，请稍候");
+        return;
+      }
       const btn = $("checkUpdateBtn");
       const box = $("updateStatusBox");
       btn.disabled = true;
@@ -3319,23 +3325,99 @@
       try {
         const r = await fetch("/api/updates/check", { method: "POST" });
         const d = await r.json();
+        const isSafeHttpsUrl = (u) => typeof u === "string" && /^https:\/\/github\.com\//i.test(u);
         if (!d.ok) {
           box.innerHTML = `<span style="color:var(--err);">${escHtml(d.error || "检查更新失败")}</span>`;
         } else if (d.has_update) {
-          const dlLink = d.recommended_asset && d.recommended_asset.download_url
-            ? ` · <a href="${escHtml(d.recommended_asset.download_url)}" target="_blank" rel="noopener noreferrer">直接下载 (${escHtml(d.recommended_asset.name)}, ${d.recommended_asset.size_mb} MB)</a>`
+          const dlUrl = d.recommended_asset && isSafeHttpsUrl(d.recommended_asset.download_url) ? d.recommended_asset.download_url : "";
+          const relUrl = isSafeHttpsUrl(d.release_url) ? d.release_url : "";
+          const dlLink = dlUrl
+            ? ` · <a href="${escHtml(dlUrl)}" target="_blank" rel="noopener noreferrer">手动下载 (${escHtml(d.recommended_asset.name)}, ${d.recommended_asset.size_mb} MB)</a>`
+            : "";
+          const relLink = relUrl
+            ? `<a href="${escHtml(relUrl)}" target="_blank" rel="noopener noreferrer">查看版本说明</a>`
+            : "";
+          const isMacDmg = d.self_update_mode === "macos_dmg";
+          const autoBtnLabel = isMacDmg ? "下载校验并打开 DMG" : "一键下载并更新重启";
+          const autoBtnHtml = d.can_self_update
+            ? `<div style="margin-top:8px;display:flex;align-items:center;gap:8px;flex-wrap:wrap;"><button class="btn btn-sm btn-primary" id="applyUpdateBtn" type="button">${autoBtnLabel}</button><span class="small muted" id="applyUpdateHint">将强制校验 SHA-256，保留全部本地历史与配置</span></div>`
             : "";
           box.innerHTML =
             `<div><strong style="color:var(--ok);">${escHtml(d.message)}</strong></div>` +
-            `<div style="margin-top:4px;"><a href="${escHtml(d.release_url || "#")}" target="_blank" rel="noopener noreferrer">查看稳定版发行说明</a>${dlLink}</div>`;
+            `<div style="margin-top:4px;">${relLink}${dlLink}</div>` +
+            autoBtnHtml;
+          if ($("applyUpdateBtn")) {
+            $("applyUpdateBtn").onclick = async () => {
+              if (updateApplyInFlight) return;
+              const hasActiveRuns = Boolean(state.streaming || Number(d.active_runs || 0) > 0);
+              const streamWarn = hasActiveRuns ? "\n\n注意：当前仍有电路任务在运行，继续更新会中断本次生成。" : "";
+              const confirmDesc = isMacDmg
+                ? `将从官方 GitHub Releases 下载 ${d.tag_name || ("v" + d.latest_version)} 的 DMG 镜像并校验 SHA-256，随后请求系统打开镜像以便拖入 Applications。`
+                : `将从官方 GitHub Releases 下载并校验 SHA-256，完成后自动替换客户端并重启（不会影响你的本地历史记录、芯片库或本地模型）。${streamWarn}`;
+              const okConfirm = await showConfirm({
+                title: `确认更新到 ${d.tag_name || ("v" + d.latest_version)}`,
+                body: confirmDesc,
+                confirmLabel: isMacDmg ? "开始下载" : "开始更新",
+              });
+              if (!okConfirm) return;
+              updateApplyInFlight = true;
+              const abtn = $("applyUpdateBtn");
+              const hint = $("applyUpdateHint");
+              if (btn) btn.disabled = true;
+              if (abtn) { abtn.disabled = true; abtn.textContent = "下载与校验中..."; }
+              if (hint) { hint.style.color = ""; hint.textContent = "正在下载更新包并校验 SHA-256，请稍候..."; }
+              try {
+                const ar = await fetch("/api/updates/apply", {
+                  method: "POST",
+                  headers: { "Content-Type": "application/json" },
+                  body: JSON.stringify({
+                    expected_tag: d.tag_name || "",
+                    allow_interrupt_runs: hasActiveRuns,
+                  }),
+                });
+                const ad = await ar.json().catch(() => ({}));
+                if (!ar.ok || !ad.ok) {
+                  updateApplyInFlight = false;
+                  if (btn) btn.disabled = false;
+                  if (abtn) { abtn.disabled = false; abtn.textContent = autoBtnLabel; }
+                  if (hint) {
+                    hint.style.color = "var(--err)";
+                    hint.textContent = ad.error || "自动更新失败";
+                  }
+                  showToast(ad.error || "自动更新失败");
+                  return;
+                }
+                if (hint) {
+                  hint.style.color = "var(--ok)";
+                  hint.textContent = ad.message || "更新已就绪";
+                }
+                if (!ad.restarting) {
+                  updateApplyInFlight = false;
+                  if (btn) btn.disabled = false;
+                  if (abtn) { abtn.disabled = false; abtn.textContent = autoBtnLabel; }
+                }
+                showToast(ad.message || "正在重启更新...");
+              } catch (err) {
+                updateApplyInFlight = false;
+                if (btn) btn.disabled = false;
+                if (abtn) { abtn.disabled = false; abtn.textContent = autoBtnLabel; }
+                if (hint) {
+                  hint.style.color = "var(--err)";
+                  hint.textContent = "更新请求异常：" + err;
+                }
+              }
+            };
+          }
         } else {
           box.innerHTML = `<div><strong>${escHtml(d.message || "已是最新稳定版")}</strong> <span class="muted">(检查时间: ${escHtml(d.checked_at || "")})</span></div>`;
         }
       } catch (e) {
         box.innerHTML = `<span style="color:var(--err);">检查更新异常：${escHtml(String(e))}</span>`;
       } finally {
-        btn.disabled = false;
-        btn.textContent = "手动检查更新";
+        if (!updateApplyInFlight) {
+          btn.disabled = false;
+          btn.textContent = "手动检查更新";
+        }
       }
     };
   }
@@ -3839,11 +3921,28 @@
         okBtn.onclick = null;
         $("confirmCancelBtn").onclick = null;
         $("confirmCloseBtn").onclick = null;
+        modal.removeEventListener("click", onBackdrop);
+        window.removeEventListener("keydown", onKey, true);
         resolve(val);
+      };
+      const onBackdrop = (ev) => {
+        if (ev.target === modal) {
+          ev.stopPropagation();
+          finish(false);
+        }
+      };
+      const onKey = (ev) => {
+        if (ev.key === "Escape") {
+          ev.preventDefault();
+          ev.stopPropagation();
+          finish(false);
+        }
       };
       okBtn.onclick = () => finish(true);
       $("confirmCancelBtn").onclick = () => finish(false);
       $("confirmCloseBtn").onclick = () => finish(false);
+      modal.addEventListener("click", onBackdrop);
+      window.addEventListener("keydown", onKey, true);
       modal.classList.add("open");
       okBtn.focus();
     });

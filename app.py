@@ -13547,19 +13547,22 @@ class AgentHTTPHandler(BaseHTTPRequestHandler):
         if not path.startswith("/api/"):
             return True
         # CSRF defense: reject cross-origin browser requests from non-loopback origins on mutating verbs;
-        # for /api/desktop/* control endpoints, enforce exact loopback host:port Origin match!
+        # for /api/desktop/* and /api/updates/apply high-privilege endpoints, enforce strict exact Origin match!
         if self.command in ("POST", "PATCH", "DELETE"):
             origin = str(self.headers.get("Origin") or "").strip()
-            if origin:
-                if not runtime_config.is_loopback_url(origin):
-                    self._send_json({"ok": False, "error": "Forbidden cross-origin request"}, HTTPStatus.FORBIDDEN)
+            is_privileged = path.startswith("/api/desktop/") or path == "/api/updates/apply"
+            if is_privileged:
+                if not origin:
+                    self._send_json({"ok": False, "error": "Missing Origin header on privileged desktop endpoint"}, HTTPStatus.FORBIDDEN)
                     return False
-                if path.startswith("/api/desktop/"):
-                    req_host = str(self.headers.get("Host") or "").strip().lower()
-                    orig_netloc = (urlparse(origin).netloc or "").strip().lower()
-                    if req_host and orig_netloc != req_host:
-                        self._send_json({"ok": False, "error": "Forbidden cross-port desktop control request"}, HTTPStatus.FORBIDDEN)
-                        return False
+                orig_p = urlparse(origin)
+                srv_port = int(getattr(self.server, "server_port", 0) or 0)
+                if orig_p.scheme != "http" or not runtime_config.is_loopback_url(origin) or (srv_port and orig_p.port != srv_port):
+                    self._send_json({"ok": False, "error": "Forbidden cross-origin or cross-port desktop control request"}, HTTPStatus.FORBIDDEN)
+                    return False
+            elif origin and not runtime_config.is_loopback_url(origin):
+                self._send_json({"ok": False, "error": "Forbidden cross-origin request"}, HTTPStatus.FORBIDDEN)
+                return False
         if not _AUTH_TOKEN:
             return True
         if path == "/api/live":
@@ -13572,9 +13575,11 @@ class AgentHTTPHandler(BaseHTTPRequestHandler):
             k, _, v = part.strip().partition("=")
             if k.strip() == "dla_token" and v.strip() == _AUTH_TOKEN:
                 return True
-        qs = parse_qs(urlparse(self.path).query or "")
-        if (qs.get("token") or [""])[0] == _AUTH_TOKEN:
-            return True
+        # Never accept query-string token on high-privilege self-update endpoint
+        if path != "/api/updates/apply":
+            qs = parse_qs(urlparse(self.path).query or "")
+            if (qs.get("token") or [""])[0] == _AUTH_TOKEN:
+                return True
         self._send_json({"ok": False, "error": "Unauthorized local desktop session"}, HTTPStatus.UNAUTHORIZED)
         return False
 
@@ -13944,11 +13949,73 @@ class AgentHTTPHandler(BaseHTTPRequestHandler):
                 cfg = runtime_config.load_settings(USER_BASE_DIR)
                 repo = str((cfg.get("updates") or {}).get("repo") or runtime_config.DEFAULT_UPDATE_REPO)
                 res = runtime_config.check_stable_update(current_version=runtime_config.APP_VERSION, repo=repo)
+                with _CLIENT_LOCK:
+                    res["active_runs"] = int(_CLIENT_STATE.get("active_runs") or 0)
                 if res.get("checked_at"):
                     runtime_config.save_settings({"updates": {"last_checked_at": res["checked_at"]}}, USER_BASE_DIR)
                 self._send_json(res)
             except Exception as exc:
                 self._send_json({"ok": False, "error": str(exc)}, HTTPStatus.INTERNAL_SERVER_ERROR)
+            return
+        if path == "/api/updates/apply":
+            updating_claimed = False
+            try:
+                body = self._read_json_body() if int(self.headers.get("Content-Length") or 0) > 0 else {}
+                expected_tag = str(body.get("expected_tag") or "").strip()
+                if not expected_tag:
+                    self._send_json({"ok": False, "code": "MISSING_EXPECTED_TAG", "error": "缺少目标版本号 expected_tag"}, HTTPStatus.BAD_REQUEST)
+                    return
+                with _CLIENT_LOCK:
+                    ctrl = dict(_DESKTOP_CONTROLLER)
+                    active_runs_n = int(_CLIENT_STATE.get("active_runs") or 0)
+                    already_updating = bool(_CLIENT_STATE.get("updating"))
+                    if not ctrl.get("is_desktop"):
+                        self._send_json({"ok": False, "code": "NOT_DESKTOP", "error": "仅桌面客户端支持一键自动更新"}, HTTPStatus.BAD_REQUEST)
+                        return
+                    if already_updating:
+                        self._send_json({"ok": False, "code": "UPDATE_IN_PROGRESS", "error": "已有更新任务正在进行中，请稍候"}, HTTPStatus.CONFLICT)
+                        return
+                    if active_runs_n > 0 and not bool(body.get("allow_interrupt_runs")):
+                        self._send_json(
+                            {"ok": False, "code": "ACTIVE_RUNS", "error": f"当前后台仍有 {active_runs_n} 个电路任务正在运行，请先停止任务或确认中断后再更新"},
+                            HTTPStatus.CONFLICT,
+                        )
+                        return
+                    exit_cb = ctrl.get("exit_app")
+                    if os.name == "nt" and not callable(exit_cb):
+                        self._send_json({"ok": False, "code": "NO_EXIT_CTRL", "error": "当前桌面退出控制器未就绪，请改用手动下载更新"}, HTTPStatus.BAD_REQUEST)
+                        return
+                    _CLIENT_STATE["updating"] = True
+                    updating_claimed = True
+
+                def _clear_updating() -> None:
+                    with _CLIENT_LOCK:
+                        _CLIENT_STATE["updating"] = False
+
+                res = runtime_config.apply_stable_update(
+                    current_version=runtime_config.APP_VERSION,
+                    expected_tag=expected_tag,
+                    user_base_dir=USER_BASE_DIR,
+                    exit_callback=exit_cb,
+                    on_unlock=_clear_updating,
+                )
+                if res.get("ok"):
+                    status = HTTPStatus.OK
+                    if not res.get("restarting"):
+                        _clear_updating()
+                elif res.get("code") == "UPDATE_IN_PROGRESS":
+                    status = HTTPStatus.CONFLICT
+                    _clear_updating()
+                else:
+                    status = HTTPStatus.BAD_REQUEST
+                    _clear_updating()
+                updating_claimed = False
+                self._send_json(res, status)
+            except Exception as exc:
+                if updating_claimed:
+                    with _CLIENT_LOCK:
+                        _CLIENT_STATE["updating"] = False
+                self._send_json({"ok": False, "code": "INTERNAL_ERROR", "error": str(exc)}, HTTPStatus.INTERNAL_SERVER_ERROR)
             return
         route = re.fullmatch(r"/api/runs/([^/]+)/steer/([^/]+)/interrupt", path)
         if route:
@@ -14535,8 +14602,19 @@ class AgentHTTPHandler(BaseHTTPRequestHandler):
             )
             return None
 
-        # Atomic DRAINING admission check: reject new runs once auto-shutdown has entered draining/stopped!
+        # Atomic DRAINING / UPDATING admission check: reject new runs while exiting or applying self-update!
         with _CLIENT_LOCK:
+            if _CLIENT_STATE.get("updating"):
+                sess["run_lock"].release()
+                self._send_json(
+                    {
+                        "ok": False,
+                        "code": "UPDATE_IN_PROGRESS",
+                        "error": "正在下载并准备应用客户端更新，请等待更新完成后再发送。",
+                    },
+                    HTTPStatus.CONFLICT,
+                )
+                return None
             if _CLIENT_STATE.get("lifecycle") in ("draining", "stopped"):
                 sess["run_lock"].release()
                 self._send_json(

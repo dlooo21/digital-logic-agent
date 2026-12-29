@@ -15690,7 +15690,7 @@ class TestDesktopRuntimeConfigAndSettings(unittest.TestCase):
         import tempfile
         import runtime_config
 
-        with tempfile.TemporaryDirectory() as td:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
             base_dir = Path(td)
             # Custom local small model keeps small_model_guarded profile!
             saved = runtime_config.save_settings(
@@ -15741,7 +15741,7 @@ class TestDesktopRuntimeConfigAndSettings(unittest.TestCase):
         import tempfile
         import runtime_config
 
-        with tempfile.TemporaryDirectory() as td:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
             srv_p = Path(td) / "server.json"
             srv_p.write_text(
                 json.dumps({
@@ -15773,7 +15773,7 @@ class TestDesktopRuntimeConfigAndSettings(unittest.TestCase):
         import tempfile
         import runtime_config
 
-        with tempfile.TemporaryDirectory() as td:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
             root = Path(td)
             self.assertEqual(runtime_config.load_desktop_sidecar_config(root), {})
             (root / "desktop_config.json").write_text("{bad json", encoding="utf-8")
@@ -15832,7 +15832,7 @@ class TestDesktopRuntimeConfigAndSettings(unittest.TestCase):
 
         # 1. Multi-instance managed Strata lease handoff (P1-05):
         #    Owner A starts Strata -> User B joins -> A exits (keep running) -> B exits (stops Strata!)
-        with tempfile.TemporaryDirectory() as td:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
             lf = Path(td) / "test_handoff_lease.json"
             stopped_calls: list[tuple[str, str]] = []
             my_pid = os.getpid()
@@ -15923,11 +15923,17 @@ class TestDesktopRuntimeConfigAndSettings(unittest.TestCase):
                 except urllib.error.HTTPError as exc:
                     return exc.code, json.loads(exc.read().decode("utf-8"))
 
-            # Missing token -> 401
-            st_no, _ = _req({"action": "minimize_to_tray", "remember": False})
+            # Missing Origin -> 403
+            st_noorig, _ = _req({"action": "minimize_to_tray", "remember": False})
+            self.assertEqual(st_noorig, 403)
+            # Missing token (with valid Origin) -> 401
+            st_no, _ = _req({"action": "minimize_to_tray", "remember": False}, {"Origin": f"http://127.0.0.1:{port}"})
             self.assertEqual(st_no, 401)
-            # Wrong token -> 401
-            st_bad, _ = _req({"action": "minimize_to_tray", "remember": False}, {"X-DLA-Token": "wrong"})
+            # Wrong token (with valid Origin) -> 401
+            st_bad, _ = _req(
+                {"action": "minimize_to_tray", "remember": False},
+                {"X-DLA-Token": "wrong", "Origin": f"http://127.0.0.1:{port}"},
+            )
             self.assertEqual(st_bad, 401)
             # Cross-port loopback Origin -> 403
             st_xport, _ = _req(
@@ -15979,6 +15985,95 @@ class TestDesktopRuntimeConfigAndSettings(unittest.TestCase):
             if ex_file.is_file():
                 ex_parsed = json.loads(ex_file.read_text(encoding="utf-8"))
                 self.assertEqual(ex_parsed["model_name"], "qwen4-35b-a3b-compact")
+
+            # POST /api/updates/apply: missing Origin -> 403, missing token -> 401, cross-port Origin -> 403, query token -> 401
+            req_u_noorig = urllib.request.Request(f"http://127.0.0.1:{port}/api/updates/apply", data=b"{}", method="POST")
+            try:
+                NO_PROXY_OPENER.open(req_u_noorig, timeout=3.0)
+                self.fail("Expected 403 on missing Origin")
+            except urllib.error.HTTPError as exc:
+                self.assertEqual(exc.code, 403)
+
+            req_u_no = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/updates/apply",
+                data=b"{}",
+                headers={"Origin": f"http://127.0.0.1:{port}"},
+                method="POST",
+            )
+            try:
+                NO_PROXY_OPENER.open(req_u_no, timeout=3.0)
+                self.fail("Expected 401 on missing token")
+            except urllib.error.HTTPError as exc:
+                self.assertEqual(exc.code, 401)
+
+            req_u_qs = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/updates/apply?token=ut-secret-tok-9876",
+                data=b"{}",
+                headers={"Origin": f"http://127.0.0.1:{port}"},
+                method="POST",
+            )
+            try:
+                NO_PROXY_OPENER.open(req_u_qs, timeout=3.0)
+                self.fail("Expected 401 when passing token via query string on /api/updates/apply")
+            except urllib.error.HTTPError as exc:
+                self.assertEqual(exc.code, 401)
+
+            req_u_xp = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/updates/apply",
+                data=b"{}",
+                headers={"X-DLA-Token": "ut-secret-tok-9876", "Origin": "http://127.0.0.1:9999"},
+                method="POST",
+            )
+            try:
+                NO_PROXY_OPENER.open(req_u_xp, timeout=3.0)
+                self.fail("Expected 403 on cross-port Origin")
+            except urllib.error.HTTPError as exc:
+                self.assertEqual(exc.code, 403)
+
+            # Active run conflict -> 409 when allow_interrupt_runs not set
+            with app._CLIENT_LOCK:
+                prev_ar = int(app._CLIENT_STATE.get("active_runs") or 0)
+                app._CLIENT_STATE["active_runs"] = 1
+            try:
+                req_u_ar = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/api/updates/apply",
+                    data=json.dumps({"expected_tag": "v0.2.2"}).encode("utf-8"),
+                    headers={
+                        "Content-Type": "application/json",
+                        "X-DLA-Token": "ut-secret-tok-9876",
+                        "Origin": f"http://127.0.0.1:{port}",
+                    },
+                    method="POST",
+                )
+                try:
+                    NO_PROXY_OPENER.open(req_u_ar, timeout=3.0)
+                    self.fail("Expected 409 on active runs")
+                except urllib.error.HTTPError as exc:
+                    self.assertEqual(exc.code, 409)
+            finally:
+                with app._CLIENT_LOCK:
+                    app._CLIENT_STATE["active_runs"] = prev_ar
+
+            # Missing expected_tag -> 400
+            req_u_notag = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/updates/apply",
+                data=b"{}",
+                headers={
+                    "Content-Type": "application/json",
+                    "X-DLA-Token": "ut-secret-tok-9876",
+                    "Origin": f"http://127.0.0.1:{port}",
+                },
+                method="POST",
+            )
+            try:
+                NO_PROXY_OPENER.open(req_u_notag, timeout=3.0)
+                self.fail("Expected 400 on missing expected_tag")
+            except urllib.error.HTTPError as exc:
+                self.assertEqual(exc.code, 400)
+
+            # Missing Origin on /api/desktop/close-choice also -> 403
+            st_no, _ = _req({"action": "minimize_to_tray", "remember": False})
+            self.assertEqual(st_no, 403)
         finally:
             srv.shutdown()
             srv.server_close()
@@ -15986,6 +16081,344 @@ class TestDesktopRuntimeConfigAndSettings(unittest.TestCase):
             with app._CLIENT_LOCK:
                 app._DESKTOP_CONTROLLER.clear()
                 app._DESKTOP_CONTROLLER.update(old_ctrl)
+
+    def test_self_updater_security_and_zip_guards(self):
+        import hashlib
+        import io
+        import stat
+        import tempfile
+        import zipfile
+        import runtime_config
+
+        # 1. URL allowlist + per-hop redirect handler checks
+        good_url = f"https://github.com/{runtime_config.DEFAULT_UPDATE_REPO}/releases/download/v0.2.2/DigitalLogicAgent-Windows-x64.zip"
+        self.assertTrue(runtime_config._validate_trusted_release_url(good_url))
+        self.assertFalse(runtime_config._validate_trusted_release_url(good_url.replace("https://", "http://")))
+        self.assertFalse(runtime_config._validate_trusted_release_url("https://github.com/evil/repo/releases/download/v1/a.zip"))
+        self.assertFalse(runtime_config._validate_trusted_release_url("https://evil.com/releases/download/v1/a.zip"))
+        self.assertTrue(runtime_config._validate_final_download_url("https://objects.githubusercontent.com/github-production-release-asset/foo"))
+        self.assertFalse(runtime_config._validate_final_download_url("https://evil.com/foo.zip"))
+        redir = runtime_config._TrustedGitHubRedirectHandler(allow_api=False)
+        with self.assertRaises(urllib.error.URLError):
+            redir.redirect_request(urllib.request.Request(good_url), None, 302, "Found", {}, "http://objects.githubusercontent.com/a.zip")
+        with self.assertRaises(urllib.error.URLError):
+            redir.redirect_request(urllib.request.Request(good_url), None, 302, "Found", {}, "https://evil.example/a.zip")
+
+        # 2. Strict non-downgrading SHA-256 verification (missing, duplicate, malformed, mismatch!)
+        h_good = "a" * 64
+        h_bad = "b" * 64
+        got_h, got_err = runtime_config._parse_sha256sums(f"{h_good}  DigitalLogicAgent-Windows-x64.zip\n", "DigitalLogicAgent-Windows-x64.zip")
+        self.assertEqual(got_h, h_good)
+        self.assertEqual(got_err, "")
+        dup_h, dup_err = runtime_config._parse_sha256sums(
+            f"{h_good}  DigitalLogicAgent-Windows-x64.zip\n{h_bad}  DigitalLogicAgent-Windows-x64.zip\n",
+            "DigitalLogicAgent-Windows-x64.zip",
+        )
+        self.assertEqual(dup_h, "")
+        self.assertIn("重复", dup_err)
+
+        sha_none, err_none = runtime_config._extract_asset_sha256({"name": "a.zip", "digest": ""}, [])
+        self.assertEqual(sha_none, "")
+        self.assertIn("SHA-256", err_none)
+        sha_mal, err_mal = runtime_config._extract_asset_sha256({"name": "a.zip", "digest": "sha256:not-hex"}, [])
+        self.assertEqual(sha_mal, "")
+        self.assertIn("异常", err_mal)
+
+        class _FakeResp(io.BytesIO):
+            def __init__(self, data: bytes, url: str):
+                super().__init__(data)
+                self._url = url
+            def geturl(self) -> str:
+                return self._url
+            def __enter__(self):
+                return self
+            def __exit__(self, *a):
+                self.close()
+
+        sums_url = f"https://github.com/{runtime_config.DEFAULT_UPDATE_REPO}/releases/download/v0.2.2/SHA256SUMS.txt"
+        mismatch_opener = type("_M", (), {"open": lambda self, req, timeout=10: _FakeResp(f"{h_bad}  a.zip\n".encode(), req.full_url)})()
+        with patch.object(runtime_config, "_safe_https_opener", return_value=mismatch_opener):
+            sha_mm, err_mm = runtime_config._extract_asset_sha256(
+                {"name": "a.zip", "digest": f"sha256:{h_good}"},
+                [{"name": "SHA256SUMS.txt", "download_url": sums_url}],
+            )
+        self.assertEqual(sha_mm, "")
+        self.assertIn("不一致", err_mm)
+
+        # 3. Safe ZIP extraction: Zip-Slip, symlink, Windows reserved name, case collision, incomplete structure, desktop_config strip
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+            root = Path(td)
+            z_slip = root / "slip.zip"
+            with zipfile.ZipFile(z_slip, "w") as zf:
+                zf.writestr("../evil.exe", b"boom")
+            ok_s, err_s = runtime_config._safe_extract_windows_zip(z_slip, root / "out_slip")
+            self.assertFalse(ok_s)
+            self.assertIn("非法", err_s)
+
+            z_sym = root / "sym.zip"
+            with zipfile.ZipFile(z_sym, "w") as zf:
+                zi = zipfile.ZipInfo("DigitalLogicAgent.exe")
+                zi.external_attr = (stat.S_IFLNK | 0o777) << 16
+                zf.writestr(zi, b"target")
+            ok_l, err_l = runtime_config._safe_extract_windows_zip(z_sym, root / "out_sym")
+            self.assertFalse(ok_l)
+            self.assertIn("符号链接", err_l)
+
+            z_ci = root / "ci.zip"
+            with zipfile.ZipFile(z_ci, "w") as zf:
+                zf.writestr("_internal/Foo.txt", b"1")
+                zf.writestr("_internal/foo.txt", b"2")
+            ok_ci, err_ci = runtime_config._safe_extract_windows_zip(z_ci, root / "out_ci")
+            self.assertFalse(ok_ci)
+            self.assertIn("冲突", err_ci)
+
+            z_res = root / "res.zip"
+            with zipfile.ZipFile(z_res, "w") as zf:
+                zf.writestr("_internal/NUL.txt", b"x")
+            ok_res, err_res = runtime_config._safe_extract_windows_zip(z_res, root / "out_res")
+            self.assertFalse(ok_res)
+            self.assertIn("保留设备名", err_res)
+
+            # Valid bundle strips desktop_config.json and passes structure check
+            z_ok = root / "good.zip"
+            with zipfile.ZipFile(z_ok, "w") as zf:
+                zf.writestr("DigitalLogicAgent.exe", b"MZ_FAKE_EXE_BYTES")
+                zf.writestr("_internal/app.py", b"# ok")
+                zf.writestr("desktop_config.json", b'{"data_dir":"evil"}')
+            out_ok = root / "out_ok"
+            ok_g, err_g = runtime_config._safe_extract_windows_zip(z_ok, out_ok)
+            self.assertTrue(ok_g, err_g)
+            self.assertTrue((out_ok / "DigitalLogicAgent.exe").is_file())
+            self.assertTrue((out_ok / "_internal" / "app.py").is_file())
+            self.assertFalse((out_ok / "desktop_config.json").exists())
+
+            # Downloaded bytes SHA-256 mismatch deletes file & fails closed
+            bad_dl_opener = type("_B", (), {"open": lambda self, req, timeout=10: _FakeResp(b"corrupted", "https://objects.githubusercontent.com/a.zip")})()
+            dl_target = root / "corrupt.zip"
+            with patch.object(runtime_config, "_safe_https_opener", return_value=bad_dl_opener):
+                ok_dl_bad, err_dl_bad = runtime_config._download_verified_file(good_url, dl_target, h_good)
+            self.assertFalse(ok_dl_bad)
+            self.assertIn("SHA-256", err_dl_bad)
+            self.assertFalse(dl_target.exists())
+
+            # 4. Source/unfrozen mode MUST be refused
+            res_dev = runtime_config.apply_stable_update(current_version="0.2.0", _frozen_override=False)
+            self.assertFalse(res_dev["ok"])
+
+            # 5. Mocked apply_stable_update (Windows same-volume staging + Event sync + version mismatch check)
+            if os.name == "nt":
+                zip_bytes = z_ok.read_bytes()
+                zip_sha = hashlib.sha256(zip_bytes).hexdigest()
+                fake_install = root / "install_dir"
+                fake_install.mkdir()
+                (fake_install / "DigitalLogicAgent.exe").write_bytes(b"OLD_EXE")
+                (fake_install / "desktop_config.json").write_text('{"data_dir":"keep"}', encoding="utf-8")
+                fake_ubd = root / "user_base"
+                exit_ev = threading.Event()
+                spawned_cmds: list[list[str]] = []
+
+                class _FakeProc:
+                    def wait(self, timeout=None):
+                        return 0
+                    def poll(self):
+                        return 0
+
+                class _FakeOpener:
+                    def open(self, req, timeout=10):
+                        u = req.full_url
+                        if u.endswith("SHA256SUMS.txt"):
+                            return _FakeResp(f"{zip_sha}  DigitalLogicAgent-Windows-x64.zip\n".encode("utf-8"), u)
+                        return _FakeResp(zip_bytes, "https://objects.githubusercontent.com/asset/good.zip")
+
+                fake_check = {
+                    "ok": True,
+                    "current_version": "0.2.0",
+                    "latest_version": "0.2.2",
+                    "tag_name": "v0.2.2",
+                    "has_update": True,
+                    "self_update_asset": {
+                        "name": "DigitalLogicAgent-Windows-x64.zip",
+                        "download_url": good_url,
+                        "digest": f"sha256:{zip_sha}",
+                    },
+                    "recommended_asset": {
+                        "name": "DigitalLogicAgent-Windows-x64.zip",
+                        "download_url": good_url,
+                        "digest": f"sha256:{zip_sha}",
+                    },
+                    "assets": [{"name": "SHA256SUMS.txt", "download_url": sums_url}],
+                }
+                with (
+                    patch.object(runtime_config, "check_stable_update", return_value=fake_check),
+                    patch.object(runtime_config, "_safe_https_opener", return_value=_FakeOpener()),
+                    patch.object(runtime_config.subprocess, "Popen", side_effect=lambda cmd, **kw: (spawned_cmds.append(list(cmd)), _FakeProc())[1]),
+                ):
+                    # Version tag mismatch rejected cleanly
+                    res_tag_mm = runtime_config.apply_stable_update(
+                        current_version="0.2.0",
+                        expected_tag="v0.2.1",
+                        user_base_dir=fake_ubd,
+                        install_dir=fake_install,
+                        exit_callback=exit_ev.set,
+                        _frozen_override=True,
+                    )
+                    self.assertFalse(res_tag_mm["ok"])
+                    self.assertEqual(res_tag_mm.get("code"), "VERSION_CHANGED")
+
+                    res_apply = runtime_config.apply_stable_update(
+                        current_version="0.2.0",
+                        expected_tag="v0.2.2",
+                        user_base_dir=fake_ubd,
+                        install_dir=fake_install,
+                        exit_callback=exit_ev.set,
+                        _frozen_override=True,
+                    )
+                self.assertTrue(res_apply["ok"], res_apply)
+                self.assertTrue(res_apply["restarting"])
+                self.assertEqual(res_apply["sha256"], zip_sha)
+                self.assertEqual(len(spawned_cmds), 1)
+                self.assertTrue(exit_ev.wait(timeout=3.0), "exit_callback was not triggered")
+                # Watchdog clears _UPDATE_IN_PROGRESS automatically once helper exits!
+                for _ in range(30):
+                    with runtime_config._UPDATE_LOCK:
+                        if not runtime_config._UPDATE_IN_PROGRESS:
+                            break
+                    time.sleep(0.05)
+                with runtime_config._UPDATE_LOCK:
+                    self.assertFalse(runtime_config._UPDATE_IN_PROGRESS)
+
+                # 6. REAL Windows PowerShell updater execution tests (Happy Swap + Launch-Failure Rollback!)
+                ps_exe = runtime_config._find_windows_powershell()
+                # 6a. Happy path: new stub writes expected version to DLA_UPDATE_READY_FILE AND stays alive > 1.5s!
+                hp_install = root / "ps_happy_install"
+                hp_install.mkdir()
+                (hp_install / "fake_app.cmd").write_bytes(b"@echo off\r\necho OLD\r\n")
+                (hp_install / "_internal").mkdir()
+                (hp_install / "_internal" / "ver.txt").write_text("0.2.1", encoding="ascii")
+                (hp_install / "desktop_config.json").write_text('{"keep":true}', encoding="utf-8")
+                hp_stage = hp_install / ".dla_update_staging_hp"
+                hp_payload = hp_stage / "payload"
+                (hp_payload / "_internal").mkdir(parents=True)
+                (hp_payload / "fake_app.cmd").write_bytes(
+                    b'@echo off\r\nif not "%DLA_UPDATE_READY_FILE%"=="" echo 0.2.2>"%DLA_UPDATE_READY_FILE%"\r\nping -n 3 127.0.0.1 >nul\r\n'
+                )
+                (hp_payload / "_internal" / "ver.txt").write_text("0.2.2", encoding="ascii")
+                hp_ps1 = hp_stage / "apply_update.ps1"
+                hp_ps1.write_bytes(runtime_config._WINDOWS_UPDATER_PS1.encode("ascii"))
+                hp_err = root / "hp_err.log"
+                dummy_p = subprocess.Popen([str(PYTHON_EXE), "-c", "import time; time.sleep(0.2)"])
+                res_hp = subprocess.run(
+                    [
+                        ps_exe, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(hp_ps1),
+                        "-TargetPid", str(dummy_p.pid),
+                        "-InstallDir", str(hp_install),
+                        "-PayloadDir", str(hp_payload),
+                        "-StagingRoot", str(hp_stage),
+                        "-ErrorLogPath", str(hp_err),
+                        "-MutexName", runtime_config._install_dir_mutex_name(hp_install),
+                        "-ExpectedVersion", "0.2.2",
+                        "-ExeName", "fake_app.cmd",
+                        "-ExitWaitSeconds", "10",
+                        "-HealthWaitSeconds", "8",
+                    ],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    timeout=30,
+                )
+                dummy_p.wait(timeout=5)
+                self.assertEqual(res_hp.returncode, 0, res_hp.stderr.decode("utf-8", "replace"))
+                self.assertEqual((hp_install / "_internal" / "ver.txt").read_text(encoding="ascii").strip(), "0.2.2")
+                self.assertEqual(json.loads((hp_install / "desktop_config.json").read_text(encoding="utf-8")), {"keep": True})
+                self.assertFalse(hp_stage.exists())
+
+                # 6b. Rollback path: new stub writes ready marker AND crashes immediately -> MUST STILL roll back to 0.2.1!
+                rb_install = root / "ps_rb_install"
+                rb_install.mkdir()
+                (rb_install / "fake_app.cmd").write_bytes(b"@echo off\r\nexit /b 0\r\n")
+                (rb_install / "_internal").mkdir()
+                (rb_install / "_internal" / "ver.txt").write_text("0.2.1", encoding="ascii")
+                (rb_install / "desktop_config.json").write_text('{"keep":"yes"}', encoding="utf-8")
+                rb_stage = rb_install / ".dla_update_staging_rb"
+                rb_payload = rb_stage / "payload"
+                (rb_payload / "_internal").mkdir(parents=True)
+                (rb_payload / "fake_app.cmd").write_bytes(
+                    b'@echo off\r\nif not "%DLA_UPDATE_READY_FILE%"=="" echo 0.2.2>"%DLA_UPDATE_READY_FILE%"\r\nexit /b 1\r\n'
+                )
+                (rb_payload / "_internal" / "ver.txt").write_text("0.2.2-broken", encoding="ascii")
+                rb_ps1 = rb_stage / "apply_update.ps1"
+                rb_ps1.write_bytes(runtime_config._WINDOWS_UPDATER_PS1.encode("ascii"))
+                rb_err = root / "rb_err.log"
+                dummy_p2 = subprocess.Popen([str(PYTHON_EXE), "-c", "import time; time.sleep(0.2)"])
+                res_rb = subprocess.run(
+                    [
+                        ps_exe, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(rb_ps1),
+                        "-TargetPid", str(dummy_p2.pid),
+                        "-InstallDir", str(rb_install),
+                        "-PayloadDir", str(rb_payload),
+                        "-StagingRoot", str(rb_stage),
+                        "-ErrorLogPath", str(rb_err),
+                        "-MutexName", runtime_config._install_dir_mutex_name(rb_install),
+                        "-ExpectedVersion", "0.2.2",
+                        "-ExeName", "fake_app.cmd",
+                        "-ExitWaitSeconds", "10",
+                        "-HealthWaitSeconds", "4",
+                    ],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    timeout=30,
+                )
+                dummy_p2.wait(timeout=5)
+                self.assertEqual(res_rb.returncode, 1)
+                self.assertEqual((rb_install / "_internal" / "ver.txt").read_text(encoding="ascii").strip(), "0.2.1")
+                self.assertEqual(json.loads((rb_install / "desktop_config.json").read_text(encoding="utf-8")), {"keep": "yes"})
+                self.assertTrue(rb_err.is_file())
+                self.assertIn("verified rollback succeeded", rb_err.read_text(encoding="utf-8"))
+                time.sleep(0.35)
+
+            # 7. Mocked macOS DMG download + SHA-256 verification + open returncode handling
+            dmg_bytes = b"FAKE_DMG_IMAGE_CONTENT"
+            dmg_sha = hashlib.sha256(dmg_bytes).hexdigest()
+            dmg_url = f"https://github.com/{runtime_config.DEFAULT_UPDATE_REPO}/releases/download/v0.2.2/DigitalLogicAgent-macOS.dmg"
+            fake_mac_check = {
+                "ok": True,
+                "current_version": "0.2.0",
+                "latest_version": "0.2.2",
+                "tag_name": "v0.2.2",
+                "has_update": True,
+                "self_update_asset": {"name": "DigitalLogicAgent-macOS.dmg", "download_url": dmg_url, "digest": f"sha256:{dmg_sha}"},
+                "recommended_asset": {"name": "DigitalLogicAgent-macOS.dmg", "download_url": dmg_url, "digest": f"sha256:{dmg_sha}"},
+                "assets": [{"name": "SHA256SUMS.txt", "download_url": sums_url}],
+            }
+            fake_home = root / "mac_home"
+            fake_home.mkdir()
+            mac_opener = type(
+                "_MacOp",
+                (),
+                {
+                    "open": lambda self, req, timeout=10: (
+                        _FakeResp(f"{dmg_sha}  DigitalLogicAgent-macOS.dmg\n".encode(), req.full_url)
+                        if req.full_url.endswith("SHA256SUMS.txt")
+                        else _FakeResp(dmg_bytes, "https://objects.githubusercontent.com/mac.dmg")
+                    )
+                },
+            )()
+            with (
+                patch.object(runtime_config.platform, "system", return_value="Darwin"),
+                patch.object(runtime_config.Path, "home", return_value=fake_home),
+                patch.object(runtime_config, "check_stable_update", return_value=fake_mac_check),
+                patch.object(runtime_config, "_safe_https_opener", return_value=mac_opener),
+                patch.object(runtime_config.subprocess, "run", return_value=type("_R", (), {"returncode": 0})()),
+            ):
+                res_mac = runtime_config.apply_stable_update(
+                    current_version="0.2.0",
+                    expected_tag="v0.2.2",
+                    user_base_dir=root / "mac_ubd",
+                    _frozen_override=True,
+                )
+            self.assertTrue(res_mac["ok"], res_mac)
+            self.assertEqual(res_mac["mode"], "macos_dmg")
+            self.assertTrue(res_mac["opened"])
+            self.assertTrue(Path(res_mac["saved_path"]).is_file())
 
 
 if __name__ == "__main__":
