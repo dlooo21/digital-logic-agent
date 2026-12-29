@@ -13609,6 +13609,10 @@ class AgentHTTPHandler(BaseHTTPRequestHandler):
             self._send_json(runtime_config.detect_hardware_info(USER_BASE_DIR))
             return
 
+        if path == "/api/strata/guide":
+            self._send_json(runtime_config.get_strata_setup_guide())
+            return
+
         if path == "/api/live":
             with _CLIENT_LOCK:
                 lc = str(_CLIENT_STATE.get("lifecycle") or "running")

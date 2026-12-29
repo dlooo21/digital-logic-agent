@@ -1,0 +1,56 @@
+{
+  "arch": "qwen4",
+  "backend": "cuda",
+  "exe": "<path-to-strata>/strata.exe",
+  "cwd": "<path-to-strata-workspace>",
+  "tokenizer": "<path-to-pack>/tokenizer",
+  "model_name": "qwen4-35b-a3b-compact",
+  "data_dir": "<path-to-strata-workspace>/state",
+  "log": "<path-to-strata-workspace>/state/strata.engine.log",
+  "host": "127.0.0.1",
+  "port": 8080,
+  "parallel": 1,
+  "open_browser": false,
+  "effort": "high",
+  "drafting": "off",
+  "reasoning_loop_recovery": "recover",
+  "sampling": {
+    "presence_penalty": 0.5
+  },
+  "args": [
+    "--pack",
+    "<path-to-pack>",
+    "--native",
+    "<path-to-models>/Qwen4-35B-A3B-Compact.strata",
+    "--ple-gguf",
+    "<path-to-models>/Qwen4-35B-A3B-PLE-Q4.gguf",
+    "--expert-cache",
+    "auto",
+    "--max-context",
+    "131072",
+    "--kv",
+    "q4_0",
+    "--kv-resident",
+    "20480",
+    "--prefill",
+    "2048",
+    "--ple-io",
+    "direct",
+    "--vram-reserve-mib",
+    "700",
+    "--prompt-cache",
+    "4",
+    "--conversation-cache-mib",
+    "0"
+  ],
+  "vision": {
+    "gpu": false,
+    "max_tokens": 1024
+  },
+  "env": {
+    "STRATA_NATIVE_DENSE_ARENA": "1",
+    "STRATA_RAM_KEEP_GIB": "5",
+    "STRATA_Q4S_PCIE_TIER": "0",
+    "STRATA_PREFILL_WARM": "1"
+  }
+}

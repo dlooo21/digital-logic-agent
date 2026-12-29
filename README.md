@@ -63,9 +63,28 @@
 
 ### 1. 完整离线版（桌面端 + Strata + Qwen4）
 - 因为 GitHub Releases 单文件有 2 GB 限制，而模型权重约 22.5 GB，客户端本体和模型包分开存放；以后在设置里点「手动检查更新」即可检测并打开新版客户端的下载链接，不用重下模型。
-- 窗口右上角「设置与参数」里带了本机硬件检测、三档预设（8GB+16GB 128K / 低内存 32K / 高配 128K），也开放了 Strata 的常用参数微调，写入 `server*.json` 前会自动留一份 `.last_good` 备份。
+- 窗口右上角「设置与参数」里带了本机硬件检测、三档预设（8GB+16GB 128K / 低内存 32K / 高配 128K）、**下载与配置引导**，也开放了 Strata 的常用参数微调，写入 `server*.json` 前会自动留一份 `.last_good` 备份。
 - Windows 下点击关闭按钮，默认会询问是最小化到系统托盘还是退出。完全退出时，会尝试停止由本程序启动且不再被其他实例使用的本地模型；勾选不再提示后下次按习惯执行。
-- 离线打包整合脚本在 `packaging/package_complete_bundle.ps1`。
+- 离线打包整合脚本在 `packaging/package_complete_bundle.ps1`（用于自行组装网盘/U 盘离线完整包）。
+
+#### 3 步自己配齐 Strata + Qwen4
+
+1. **下载桌面客户端（约 14 MB）**：前往本仓库 [Releases 页面](https://github.com/dlooo21/digital-logic-agent/releases) 下载对应系统的压缩包或镜像，解压/安装后即可打开。
+2. **安装 Strata 推理引擎**（NVIDIA RTX 50 系显卡需驱动 `>= 580.65` / CUDA 13）：
+   - Windows PowerShell：
+     ```powershell
+     irm -TimeoutSec 120 https://github.com/Niko1221/Strata/releases/latest/download/install.ps1 | iex
+     ```
+   - macOS / Linux：
+     ```bash
+     curl -fsSL https://github.com/Niko1221/Strata/releases/latest/download/install.sh | sh
+     ```
+   - 也可以直接到 [Niko1221/Strata Releases](https://github.com/Niko1221/Strata/releases) 手动下载。
+3. **下载 `Qwen4-35B-A3B` Compact 权重（约 22.5 GB）并套用参数**：
+   - 可以直接运行 `strata launch` 按交互引导拉取，也可以提前下载 `Qwen4-35B-A3B-Compact.strata` 和 `Qwen4-35B-A3B-PLE-Q4.gguf`：
+     - 国内高速源（ModelScope）：[strata-engine/Qwen4-35B-A3B-Strata](https://www.modelscope.cn/models/strata-engine/Qwen4-35B-A3B-Strata)
+     - 官方源（Hugging Face）：[strata-engine/Qwen4-35B-A3B-Strata](https://huggingface.co/strata-engine/Qwen4-35B-A3B-Strata)
+   - 8 GB 显存 + 16 GB 内存调优好的参考配置模板见 [`packaging/server.example.json`](packaging/server.example.json)（也可以在软件「设置与参数 → 下载 / 配置引导」里一键复制）。启动 Strata 监听 `127.0.0.1:8080` 后，客户端右上角会自动变绿显示模型在线。
 
 ### 2. 独立 Harness 版（接自己的本地模型 / 纯工作台）
 如果你手里已经有跑好的本地模型（Strata / Ollama / LM Studio / vLLM）或云端 OpenAI 兼容接口，直接跑客户端就行：

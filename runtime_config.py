@@ -725,6 +725,72 @@ def _set_cli_flag(args_list: list[str], flag: str, value: str) -> list[str]:
     return out
 
 
+def get_strata_setup_guide() -> dict[str, Any]:
+    """Return curated official download links, install commands, and tuned server.example.json template.
+
+    Kept on the Python side so web/index.html stays 100% free of hardcoded external URLs while the
+    Settings UI can still open official download pages on explicit user click.
+    """
+    server_template = {
+        "arch": "qwen4",
+        "backend": "cuda",
+        "exe": "<path-to-strata>/strata.exe",
+        "cwd": "<path-to-strata-workspace>",
+        "tokenizer": "<path-to-pack>/tokenizer",
+        "model_name": "qwen4-35b-a3b-compact",
+        "data_dir": "<path-to-strata-workspace>/state",
+        "log": "<path-to-strata-workspace>/state/strata.engine.log",
+        "host": "127.0.0.1",
+        "port": 8080,
+        "parallel": 1,
+        "open_browser": False,
+        "effort": "high",
+        "drafting": "off",
+        "reasoning_loop_recovery": "recover",
+        "sampling": {"presence_penalty": 0.5},
+        "args": [
+            "--pack", "<path-to-pack>",
+            "--native", "<path-to-models>/Qwen4-35B-A3B-Compact.strata",
+            "--ple-gguf", "<path-to-models>/Qwen4-35B-A3B-PLE-Q4.gguf",
+            "--expert-cache", "auto",
+            "--max-context", "131072",
+            "--kv", "q4_0",
+            "--kv-resident", "20480",
+            "--prefill", "2048",
+            "--ple-io", "direct",
+            "--vram-reserve-mib", "700",
+            "--prompt-cache", "4",
+            "--conversation-cache-mib", "0",
+        ],
+        "vision": {"gpu": False, "max_tokens": 1024},
+        "env": {
+            "STRATA_NATIVE_DENSE_ARENA": "1",
+            "STRATA_RAM_KEEP_GIB": "5",
+            "STRATA_Q4S_PCIE_TIER": "0",
+            "STRATA_PREFILL_WARM": "1",
+        },
+    }
+    return {
+        "ok": True,
+        "links": {
+            "strata_releases": "https://github.com/Niko1221/Strata/releases",
+            "model_modelscope": "https://www.modelscope.cn/models/strata-engine/Qwen4-35B-A3B-Strata",
+            "model_huggingface": "https://huggingface.co/strata-engine/Qwen4-35B-A3B-Strata",
+            "app_releases": f"https://github.com/{DEFAULT_UPDATE_REPO}/releases",
+        },
+        "commands": {
+            "install_windows": "irm -TimeoutSec 120 https://github.com/Niko1221/Strata/releases/latest/download/install.ps1 | iex",
+            "install_macos": "curl -fsSL https://github.com/Niko1221/Strata/releases/latest/download/install.sh | sh",
+            "launch_interactive": "strata launch",
+        },
+        "required_files": [
+            "Qwen4-35B-A3B-Compact.strata (~11.5 GB)",
+            "Qwen4-35B-A3B-PLE-Q4.gguf (~11.0 GB)",
+        ],
+        "server_example_json": json.dumps(server_template, ensure_ascii=False, indent=2),
+    }
+
+
 def apply_strata_server_config(
     strata_cfg: dict[str, Any],
     *,

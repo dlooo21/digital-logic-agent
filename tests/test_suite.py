@@ -15959,6 +15959,26 @@ class TestDesktopRuntimeConfigAndSettings(unittest.TestCase):
             log_out = buf.getvalue()
             self.assertNotIn("ut-secret-tok-9876", log_out)
             self.assertIn("token=<redacted>", log_out)
+
+            # Strata setup guide endpoint + packaging/server.example.json integrity
+            req_g = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/strata/guide",
+                headers={"X-DLA-Token": "ut-secret-tok-9876"},
+                method="GET",
+            )
+            with NO_PROXY_OPENER.open(req_g, timeout=3.0) as resp_g:
+                guide_d = json.loads(resp_g.read().decode("utf-8"))
+            self.assertTrue(guide_d.get("ok"))
+            self.assertIn("github.com/Niko1221/Strata/releases", guide_d["links"]["strata_releases"])
+            self.assertIn("modelscope.cn", guide_d["links"]["model_modelscope"])
+            self.assertIn("huggingface.co", guide_d["links"]["model_huggingface"])
+            tpl_parsed = json.loads(guide_d["server_example_json"])
+            self.assertEqual(tpl_parsed["port"], 8080)
+            self.assertIn("131072", tpl_parsed["args"])
+            ex_file = SOURCE_ROOT / "packaging" / "server.example.json"
+            if ex_file.is_file():
+                ex_parsed = json.loads(ex_file.read_text(encoding="utf-8"))
+                self.assertEqual(ex_parsed["model_name"], "qwen4-35b-a3b-compact")
         finally:
             srv.shutdown()
             srv.server_close()
