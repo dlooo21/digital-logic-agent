@@ -16,7 +16,6 @@ PYTHON_BIN="${BUILD_PYTHON:-python3}"
   --add-data "web/index.html:web" \
   --add-data "LICENSE:." \
   --add-data "THIRD_PARTY_NOTICES.md:." \
-  --add-data "PRIVACY.md:." \
   --collect-all "webview" \
   --hidden-import "webview" \
   --hidden-import "chips" \
@@ -36,9 +35,17 @@ PYTHON_BIN="${BUILD_PYTHON:-python3}"
 echo "[OK] Built macOS app bundle at $REPO_ROOT/dist/DigitalLogicAgent.app"
 if command -v hdiutil >/dev/null 2>&1; then
   rm -f "$REPO_ROOT/dist/DigitalLogicAgent-macOS.dmg"
-  hdiutil create -volname "DigitalLogicAgent" \
-    -srcfolder "$REPO_ROOT/dist/DigitalLogicAgent.app" \
-    -ov -format UDZO \
-    "$REPO_ROOT/dist/DigitalLogicAgent-macOS.dmg"
-  echo "[OK] Created DMG at $REPO_ROOT/dist/DigitalLogicAgent-macOS.dmg"
+  for attempt in 1 2 3; do
+    if hdiutil create -volname "DigitalLogicAgent" \
+      -srcfolder "$REPO_ROOT/dist/DigitalLogicAgent.app" \
+      -ov -format UDZO \
+      "$REPO_ROOT/dist/DigitalLogicAgent-macOS.dmg"; then
+      echo "[OK] Created DMG at $REPO_ROOT/dist/DigitalLogicAgent-macOS.dmg"
+      break
+    fi
+    if [ "$attempt" -eq 3 ]; then
+      exit 1
+    fi
+    sleep 2
+  done
 fi

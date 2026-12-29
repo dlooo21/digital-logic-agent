@@ -2441,6 +2441,16 @@
           <input type="checkbox" id="cfgUseProxy" />
           外网云端请求允许使用系统代理（本地 127.0.0.1 始终强制直连免代理）
         </label>
+        <div id="cfgDesktopCloseRow" style="display:none;grid-template-columns:1fr;gap:4px;">
+          <label class="small" style="display:flex;flex-direction:column;gap:4px;">
+            <span class="muted">桌面端点击窗口关闭按钮（×）时</span>
+            <select id="cfgCloseAction" class="search-input">
+              <option value="ask">每次询问（推荐：可选最小化到托盘或彻底退出）</option>
+              <option value="minimize_to_tray">直接最小化到系统托盘（保持本地模型后台待命）</option>
+              <option value="exit">直接完全退出（同时关闭本应用拉起的本地模型并释放显存）</option>
+            </select>
+          </label>
+        </div>
         <div style="display:flex;justify-content:flex-end;gap:8px;">
           <button class="btn btn-sm btn-primary" id="saveProviderBtn" type="button">保存模型与策略设置</button>
         </div>
@@ -2537,11 +2547,41 @@
           </label>
         </div>
         <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
-          <span class="small muted">为保障安全，Web 界面不直接执行任意外部命令；写入配置前自动备份 .last_good。</span>
+          <span class="small muted">写入配置前会自动备份 .last_good，修改后重启应用或本地 Strata 生效。</span>
           <div style="display:flex;gap:8px;">
             <button class="btn btn-sm btn-primary" id="saveStrataOnlyBtn" type="button">保存并写入参数</button>
           </div>
         </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- Desktop Window Close Confirmation Modal (Minimize to Tray vs Full Exit) -->
+<div class="modal-backdrop" id="closeConfirmModal">
+  <div class="modal confirm-modal" style="max-width:460px;">
+    <div class="modal-head">
+      <h3>关闭窗口</h3>
+      <button class="btn btn-sm" id="closePromptCancelTopBtn" type="button">取消</button>
+    </div>
+    <div class="confirm-body" style="display:flex;flex-direction:column;gap:10px;">
+      <div id="closePromptStreamingWarn" style="display:none;padding:8px 10px;border-radius:6px;border:1px solid var(--warn);background:var(--warn-soft);color:var(--warn);font-size:12.5px;">
+        当前还有电路任务正在运行，完全退出会中断本次生成。
+      </div>
+      <div style="font-size:13px;line-height:1.6;">
+        <div><strong>最小化到托盘</strong>：窗口隐藏到右下角托盘，后台模型保持热待命（仍会占用显存和内存），点击托盘图标可秒回。</div>
+        <div style="margin-top:6px;"><strong>完全退出</strong>：关闭程序并停止本应用拉起的本地 Strata，立刻释放显存和内存。</div>
+      </div>
+      <label class="small muted" style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;margin-top:2px;">
+        <input type="checkbox" id="closePromptRememberChk" />
+        记住我的选择，以后不再提示（可在「设置与参数」里随时改回）
+      </label>
+    </div>
+    <div class="confirm-foot" style="justify-content:space-between;">
+      <button class="btn" id="closePromptCancelBtn" type="button">取消</button>
+      <div style="display:flex;gap:8px;">
+        <button class="btn btn-danger" id="closePromptExitBtn" type="button">完全退出</button>
+        <button class="btn btn-primary" id="closePromptTrayBtn" type="button">最小化到托盘</button>
       </div>
     </div>
   </div>
@@ -2882,6 +2922,14 @@
     $("cfgApiKey").placeholder = llm.has_api_key ? `已保存 (${llm.api_key_masked})，留空保持不变` : "本地模型可留空，云端模型填入密钥";
     $("cfgMaxTokens").value = llm.max_tokens ?? 20480;
     $("cfgUseProxy").checked = !!llm.use_system_proxy;
+    if ($("cfgCloseAction")) {
+      const desk = s.desktop || {};
+      $("cfgCloseAction").value = desk.close_action || "ask";
+    }
+    if ($("cfgDesktopCloseRow")) {
+      const drt = s.desktop_runtime || {};
+      $("cfgDesktopCloseRow").style.display = drt.tray_supported ? "grid" : "none";
+    }
     fillStrataFields(s.strata || {});
   }
 
@@ -2896,6 +2944,62 @@
     }
   }
   if ($("openSettingsBtn")) $("openSettingsBtn").onclick = openSettingsModal;
+
+  // ---------- Desktop Close Confirmation Modal (Minimize to Tray vs Full Exit) ----------
+  let closePromptSubmitting = false;
+  function setClosePromptBusy(busy) {
+    closePromptSubmitting = !!busy;
+    ["closePromptCancelBtn", "closePromptCancelTopBtn", "closePromptTrayBtn", "closePromptExitBtn"].forEach((id) => {
+      if ($(id)) $(id).disabled = closePromptSubmitting;
+    });
+  }
+  function closeDesktopPromptModal() {
+    if (closePromptSubmitting) return;
+    if ($("closeConfirmModal")) $("closeConfirmModal").classList.remove("open");
+  }
+  async function submitDesktopCloseChoice(action) {
+    if (closePromptSubmitting) return;
+    const remember = !!($("closePromptRememberChk") && $("closePromptRememberChk").checked);
+    setClosePromptBusy(true);
+    try {
+      const r = await fetch("/api/desktop/close-choice", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action, remember }),
+      });
+      const d = await r.json().catch(() => ({}));
+      if (!r.ok || !d.ok) {
+        setClosePromptBusy(false);
+        showToast(d.error || "执行关闭操作失败");
+        return;
+      }
+      setClosePromptBusy(false);
+      if ($("closeConfirmModal")) $("closeConfirmModal").classList.remove("open");
+    } catch (e) {
+      setClosePromptBusy(false);
+      showToast("执行关闭操作失败：" + e);
+    }
+  }
+  window.__dlaOpenClosePrompt = () => {
+    const modal = $("closeConfirmModal");
+    if (!modal) return;
+    const alreadyOpen = modal.classList.contains("open");
+    if (!alreadyOpen && $("closePromptRememberChk")) {
+      $("closePromptRememberChk").checked = false;
+    }
+    if ($("closePromptStreamingWarn")) {
+      $("closePromptStreamingWarn").style.display = state.streaming ? "block" : "none";
+    }
+    if (!alreadyOpen) {
+      setClosePromptBusy(false);
+      modal.classList.add("open");
+    }
+    if ($("closePromptTrayBtn")) $("closePromptTrayBtn").focus();
+  };
+  if ($("closePromptCancelBtn")) $("closePromptCancelBtn").onclick = closeDesktopPromptModal;
+  if ($("closePromptCancelTopBtn")) $("closePromptCancelTopBtn").onclick = closeDesktopPromptModal;
+  if ($("closePromptTrayBtn")) $("closePromptTrayBtn").onclick = () => submitDesktopCloseChoice("minimize_to_tray");
+  if ($("closePromptExitBtn")) $("closePromptExitBtn").onclick = () => submitDesktopCloseChoice("exit");
 
   if ($("applyPresetFieldsBtn")) {
     $("applyPresetFieldsBtn").onclick = () => {
@@ -2941,6 +3045,9 @@
           api_key: rawKey ? rawKey : "__KEEP_EXISTING__",
           max_tokens: Number($("cfgMaxTokens").value || 20480),
           use_system_proxy: $("cfgUseProxy").checked,
+        },
+        desktop: {
+          close_action: $("cfgCloseAction") ? $("cfgCloseAction").value : "ask",
         },
       };
       try {
@@ -4231,7 +4338,14 @@
     closeSessionPopover();
   });
   window.addEventListener("keydown", (ev) => {
-    if (ev.key === "Escape") closeSessionPopover();
+    if (ev.key === "Escape") {
+      closeSessionPopover();
+      if ($("closeConfirmModal") && $("closeConfirmModal").classList.contains("open")) {
+        closeDesktopPromptModal();
+      } else if ($("settingsModal") && $("settingsModal").classList.contains("open")) {
+        $("settingsModal").classList.remove("open");
+      }
+    }
   });
   $("sidebarSessionList").addEventListener("scroll", closeSessionPopover, { passive: true });
 
@@ -7392,7 +7506,12 @@
   });
   window.addEventListener("focus", sendHeartbeat);
 
-  // Boot
+  // Boot: strip per-launch desktop session token from address bar immediately once cookie is set
+  try {
+    if (window.location.search && /(?:^\?|&)token=/.test(window.location.search)) {
+      window.history.replaceState(null, "", window.location.pathname + window.location.hash);
+    }
+  } catch {}
   restoreSavedWidths();
   applyPanelCollapse();
   initPresets();

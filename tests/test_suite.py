@@ -34,7 +34,7 @@ from unittest.mock import patch
 
 SOURCE_ROOT = Path(__file__).resolve().parent.parent
 _sandbox = tempfile.TemporaryDirectory(prefix="dla-tests-")
-PROJECT_ROOT = Path(_sandbox.name)
+PROJECT_ROOT = Path(_sandbox.name).resolve()
 for source in SOURCE_ROOT.iterdir():
     if source.suffix in (".py", ".cmd", ".md", ".vbs"):
         shutil.copyfile(source, PROJECT_ROOT / source.name)
@@ -2177,9 +2177,14 @@ class TestSessionsCompactionAndLimits(unittest.TestCase):
 
         port = _find_free_port()
         marker_file = PROJECT_ROOT / f"_ut_strata_stop_{uuid.uuid4().hex[:6]}.txt"
-        fake_cmd = PROJECT_ROOT / f"_ut_fake_strata_{uuid.uuid4().hex[:6]}.cmd"
         lease_file_tmp = PROJECT_ROOT / "outputs" / f"_ut_bye_lease_{uuid.uuid4().hex[:6]}.json"
-        fake_cmd.write_bytes(f'@echo off\r\necho %1 %2 > "{marker_file}"\r\n'.encode("ascii"))
+        if os.name == "nt":
+            fake_cmd = PROJECT_ROOT / f"_ut_fake_strata_{uuid.uuid4().hex[:6]}.cmd"
+            fake_cmd.write_bytes(f'@echo off\r\necho %1 %2 > "{marker_file}"\r\n'.encode("ascii"))
+        else:
+            fake_cmd = PROJECT_ROOT / f"_ut_fake_strata_{uuid.uuid4().hex[:6]}.sh"
+            fake_cmd.write_text(f'#!/bin/sh\necho "$1 $2" > "{marker_file}"\n', encoding="utf-8")
+            os.chmod(fake_cmd, 0o755)
         child_env = dict(os.environ)
         child_env["DLA_STRATA_LEASE_FILE"] = str(lease_file_tmp)
         srv_proc = subprocess.Popen(
@@ -15791,6 +15796,19 @@ class TestDesktopRuntimeConfigAndSettings(unittest.TestCase):
         self.assertNotIn("openModal(", html)
         self.assertIn('$("settingsModal").classList.add("open")', html)
         self.assertIn('d.strata_status === "starting"', html)
+        self.assertIn("closeConfirmModal", html)
+        self.assertIn("__dlaOpenClosePrompt", html)
+        self.assertIn("cfgCloseAction", html)
+
+        # Desktop close_action persistence & validation
+        with tempfile.TemporaryDirectory() as td_ca:
+            bdir = Path(td_ca)
+            s_def = runtime_config.load_settings(bdir)
+            self.assertEqual(s_def["desktop"]["close_action"], "ask")
+            s_tray = runtime_config.save_settings({"desktop": {"close_action": "minimize_to_tray"}}, bdir)
+            self.assertEqual(s_tray["desktop"]["close_action"], "minimize_to_tray")
+            s_bad = runtime_config.save_settings({"desktop": {"close_action": "invalid_mode"}}, bdir)
+            self.assertEqual(s_bad["desktop"]["close_action"], "minimize_to_tray")
 
         # Health endpoint surfaces "starting" while managed local Strata is warming up
         old_ms = app._get_managed_strata_status()
@@ -15805,6 +15823,148 @@ class TestDesktopRuntimeConfigAndSettings(unittest.TestCase):
         finally:
             app._STRATA_URL = old_url
             app._set_managed_strata_status(old_ms.get("status", "idle"), old_ms.get("message", ""))
+
+    def test_desktop_close_choice_auth_multi_instance_lease_and_token_redaction(self):
+        import io
+        import tempfile
+        from http.server import ThreadingHTTPServer
+
+        # 1. Multi-instance managed Strata lease handoff (P1-05):
+        #    Owner A starts Strata -> User B joins -> A exits (keep running) -> B exits (stops Strata!)
+        with tempfile.TemporaryDirectory() as td:
+            lf = Path(td) / "test_handoff_lease.json"
+            stopped_calls: list[tuple[str, str]] = []
+            my_pid = os.getpid()
+            other_pid = my_pid + 999999  # simulated peer PID
+            lf.write_text(
+                json.dumps({
+                    "users": [other_pid, my_pid],
+                    "owners": [other_pid],
+                    "managed": True,
+                    "cmd": "fake_strata.cmd",
+                    "profile": "128k",
+                }),
+                encoding="utf-8",
+            )
+            # Simulate peer A already gone (_is_pid_alive(other_pid) == False), leaving B (my_pid) as last user
+            with patch.object(app, "_is_pid_alive", side_effect=lambda p: p == my_pid):
+                did_stop = app._update_strata_lease_file(
+                    "release_and_stop",
+                    owns_strata=False,
+                    lease_file=lf,
+                    stop_fn=lambda c, pr: stopped_calls.append((c, pr)),
+                )
+            self.assertTrue(did_stop)
+            self.assertEqual(stopped_calls, [("fake_strata.cmd", "128k")])
+            self.assertFalse(lf.exists())
+
+        # 2. P0-04: CLI/override URL to a different host MUST NOT inherit stored cloud api_key
+        old_url = app._STRATA_URL
+        old_cli = app._CLI_STRATA_OVERRIDE
+        old_ubd = app.USER_BASE_DIR
+        with tempfile.TemporaryDirectory() as td_k:
+            try:
+                app.USER_BASE_DIR = Path(td_k)
+                import runtime_config
+                runtime_config.save_settings(
+                    {
+                        "provider_mode": "cloud",
+                        "llm": {
+                            "base_url": "https://api.example.com",
+                            "model": "demo-m",
+                            "api_key": "demo-secret-key-xyz",
+                        },
+                    },
+                    app.USER_BASE_DIR,
+                )
+                app._STRATA_URL = "http://127.0.0.1:19999"
+                app._CLI_STRATA_OVERRIDE = True
+                rt_ov = app._active_llm_runtime()
+                self.assertEqual(rt_ov["api_key"], "")
+            finally:
+                app._STRATA_URL = old_url
+                app._CLI_STRATA_OVERRIDE = old_cli
+                app.USER_BASE_DIR = old_ubd
+
+        # 3. P0-05 + P1-07: Desktop close-choice auth, cross-port Origin, strict bool, and verbose token redaction
+        old_tok = app._AUTH_TOKEN
+        with app._CLIENT_LOCK:
+            old_ctrl = dict(app._DESKTOP_CONTROLLER)
+        called: list[str] = []
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), app.AgentHTTPHandler)
+        port = int(srv.server_address[1])
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        try:
+            app._AUTH_TOKEN = "ut-secret-tok-9876"
+            with app._CLIENT_LOCK:
+                app._DESKTOP_CONTROLLER.clear()
+                app._DESKTOP_CONTROLLER.update({
+                    "is_desktop": True,
+                    "tray_supported": True,
+                    "hide_to_tray": lambda: called.append("hide"),
+                    "exit_app": lambda: called.append("exit"),
+                })
+
+            def _req(payload: dict[str, Any], headers: dict[str, str] | None = None):
+                hdrs = {"Content-Type": "application/json"}
+                if headers:
+                    hdrs.update(headers)
+                r = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/api/desktop/close-choice",
+                    data=json.dumps(payload).encode("utf-8"),
+                    headers=hdrs,
+                    method="POST",
+                )
+                try:
+                    with NO_PROXY_OPENER.open(r, timeout=3.0) as resp:
+                        return resp.status, json.loads(resp.read().decode("utf-8"))
+                except urllib.error.HTTPError as exc:
+                    return exc.code, json.loads(exc.read().decode("utf-8"))
+
+            # Missing token -> 401
+            st_no, _ = _req({"action": "minimize_to_tray", "remember": False})
+            self.assertEqual(st_no, 401)
+            # Wrong token -> 401
+            st_bad, _ = _req({"action": "minimize_to_tray", "remember": False}, {"X-DLA-Token": "wrong"})
+            self.assertEqual(st_bad, 401)
+            # Cross-port loopback Origin -> 403
+            st_xport, _ = _req(
+                {"action": "minimize_to_tray", "remember": False},
+                {"X-DLA-Token": "ut-secret-tok-9876", "Origin": "http://127.0.0.1:9999"},
+            )
+            self.assertEqual(st_xport, 403)
+            # Non-boolean remember -> 400
+            st_str, _ = _req(
+                {"action": "minimize_to_tray", "remember": "false"},
+                {"X-DLA-Token": "ut-secret-tok-9876", "Origin": f"http://127.0.0.1:{port}"},
+            )
+            self.assertEqual(st_str, 400)
+            # Valid request -> 200 and fires hide_to_tray callback
+            st_ok, body_ok = _req(
+                {"action": "minimize_to_tray", "remember": False},
+                {"X-DLA-Token": "ut-secret-tok-9876", "Origin": f"http://127.0.0.1:{port}"},
+            )
+            self.assertEqual(st_ok, 200, body_ok)
+            time.sleep(0.08)
+            self.assertEqual(called, ["hide"])
+
+            # Verbose log redaction check
+            buf = io.StringIO()
+            with patch.dict(os.environ, {"DLA_VERBOSE": "1"}), patch.object(sys, "stderr", buf):
+                req_idx = urllib.request.Request(f"http://127.0.0.1:{port}/?token=ut-secret-tok-9876", method="GET")
+                with NO_PROXY_OPENER.open(req_idx, timeout=3.0) as resp_i:
+                    resp_i.read()
+            log_out = buf.getvalue()
+            self.assertNotIn("ut-secret-tok-9876", log_out)
+            self.assertIn("token=<redacted>", log_out)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            app._AUTH_TOKEN = old_tok
+            with app._CLIENT_LOCK:
+                app._DESKTOP_CONTROLLER.clear()
+                app._DESKTOP_CONTROLLER.update(old_ctrl)
 
 
 if __name__ == "__main__":

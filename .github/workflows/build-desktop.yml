@@ -46,6 +46,7 @@ jobs:
         with:
           name: DigitalLogicAgent-Windows-x64
           path: dist/DigitalLogicAgent-Windows-x64.zip
+          if-no-files-found: error
 
   build-macos:
     name: Build macOS Apple Silicon Desktop App
@@ -64,6 +65,7 @@ jobs:
         with:
           name: DigitalLogicAgent-macOS-arm64
           path: dist/DigitalLogicAgent-macOS.dmg
+          if-no-files-found: error
 
   release:
     name: Publish Stable GitHub Release

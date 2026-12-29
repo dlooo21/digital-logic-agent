@@ -32,6 +32,7 @@ DEFAULT_UPDATE_REPO = "dlooo21/digital-logic-agent"
 
 PROVIDER_MODES = ("managed_strata", "custom_local", "cloud", "workbench_only")
 HARNESS_PROFILES = ("small_model_guarded", "lightweight", "workbench_only")
+DESKTOP_CLOSE_ACTIONS = ("ask", "minimize_to_tray", "exit")
 
 STRATA_PRESETS: dict[str, dict[str, Any]] = {
     "verified_8gb_128k": {
@@ -108,32 +109,59 @@ def resolve_install_dir() -> Path:
     return Path(__file__).resolve().parent
 
 
+def _candidate_install_roots(install_dir: Path | None = None) -> list[Path]:
+    root = install_dir or resolve_install_dir()
+    roots = [root]
+    # On macOS PyInstaller .app bundles, executable lives in Foo.app/Contents/MacOS; also check beside Foo.app
+    if (
+        platform.system() == "Darwin"
+        and root.name == "MacOS"
+        and root.parent.name == "Contents"
+        and len(root.parents) >= 3
+        and root.parents[1].suffix == ".app"
+    ):
+        roots.append(root.parents[2])
+    return roots
+
+
 def load_desktop_sidecar_config(install_dir: Path | None = None) -> dict[str, Any]:
-    """Read optional local-disk-only desktop_config.json next to the executable.
+    """Read optional local-disk-only desktop_config.json next to the executable or macOS .app bundle.
 
     Security boundary: NEVER writable via HTTP APIs; allows portable/local desktop builds
     to point at an existing user data directory or opt into silent managed Strata launch
     without hardcoding machine-specific paths into source code.
     """
-    root = install_dir or resolve_install_dir()
-    cfg_path = root / "desktop_config.json"
-    if not cfg_path.is_file():
+    cfg_path: Path | None = None
+    for base in _candidate_install_roots(install_dir):
+        cand = base / "desktop_config.json"
+        if cand.is_file():
+            cfg_path = cand
+            break
+    if cfg_path is None:
         return {}
     try:
         raw = json.loads(cfg_path.read_text(encoding="utf-8"))
         if not isinstance(raw, dict):
             return {}
+        cfg_dir = cfg_path.parent
         out: dict[str, Any] = {}
         data_dir = str(raw.get("data_dir") or "").strip()
         if data_dir:
-            out["data_dir"] = data_dir
+            dp = Path(data_dir).expanduser()
+            if not dp.is_absolute():
+                dp = (cfg_dir / dp).resolve()
+            out["data_dir"] = str(dp)
         if isinstance(raw.get("auto_start_strata"), bool):
             out["auto_start_strata"] = raw["auto_start_strata"]
         cmd_path = str(raw.get("managed_strata_cmd") or "").strip()
         if cmd_path:
-            out["managed_strata_cmd"] = cmd_path
+            cp = Path(cmd_path).expanduser()
+            if not cp.is_absolute():
+                cp = (cfg_dir / cp).resolve()
+            if cp.suffix.lower() in (".cmd", ".bat", ".sh"):
+                out["managed_strata_cmd"] = str(cp)
         profile = str(raw.get("managed_strata_profile") or "").strip()
-        if profile:
+        if profile and re.fullmatch(r"[A-Za-z0-9._-]{1,32}", profile):
             out["managed_strata_profile"] = profile
         return out
     except Exception:
@@ -201,6 +229,9 @@ def default_settings() -> dict[str, Any]:
             "channel": "stable",
             "last_checked_at": "",
         },
+        "desktop": {
+            "close_action": "ask",
+        },
     }
 
 
@@ -251,7 +282,7 @@ def validate_and_merge_settings(current: dict[str, Any], patch: dict[str, Any]) 
         for k in ("provider_mode", "harness_profile"):
             if current.get(k) in (PROVIDER_MODES if k == "provider_mode" else HARNESS_PROFILES):
                 out[k] = current[k]
-        for sec in ("llm", "strata", "updates"):
+        for sec in ("llm", "strata", "updates", "desktop"):
             if isinstance(current.get(sec), dict):
                 out[sec].update(current[sec])
 
@@ -363,6 +394,13 @@ def validate_and_merge_settings(current: dict[str, Any], patch: dict[str, Any]) 
         if "last_checked_at" in pu:
             out["updates"]["last_checked_at"] = str(pu["last_checked_at"] or "")[:40]
 
+    if isinstance(patch.get("desktop"), dict):
+        pd = patch["desktop"]
+        if "close_action" in pd:
+            ca = str(pd["close_action"] or "ask").strip().lower()
+            if ca in DESKTOP_CLOSE_ACTIONS:
+                out["desktop"]["close_action"] = ca
+
     # Managed local Strata mode ALWAYS enforces local loopback URL, no system proxy, and clears any cloud API key
     if out["provider_mode"] == "managed_strata":
         st_port = int(out["strata"].get("port") or 8080)
@@ -419,14 +457,13 @@ def sanitize_settings_for_ui(cfg: dict[str, Any]) -> dict[str, Any]:
 
 def detect_bundled_strata_dir(install_dir: Path | None = None) -> Path | None:
     """Detect optional bundled Strata runtime folder next to the desktop app (All-in-One Complete Edition)."""
-    root = install_dir or resolve_install_dir()
-    for cand in (root / "strata", root / "runtime" / "strata", root.parent / "strata"):
-        if not cand.is_dir():
-            continue
-        exe_names = ("strata.exe", "strata")
-        for en in exe_names:
-            if (cand / en).is_file() or (cand / "bin" / en).is_file():
-                return cand
+    for root in _candidate_install_roots(install_dir):
+        for cand in (root / "strata", root / "runtime" / "strata", root.parent / "strata"):
+            if not cand.is_dir():
+                continue
+            for en in ("strata.exe", "strata"):
+                if (cand / en).is_file() or (cand / "bin" / en).is_file():
+                    return cand
     return None
 
 

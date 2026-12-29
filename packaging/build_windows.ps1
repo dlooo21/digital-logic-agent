@@ -19,7 +19,6 @@ try {
         --add-data "web/index.html;web" `
         --add-data "LICENSE;." `
         --add-data "THIRD_PARTY_NOTICES.md;." `
-        --add-data "PRIVACY.md;." `
         --collect-all "webview" `
         --collect-all "pythonnet" `
         --collect-all "clr_loader" `

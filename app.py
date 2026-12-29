@@ -60,6 +60,7 @@ import user_store  # noqa: E402
 _AUTH_TOKEN = ""
 _CLI_STRATA_OVERRIDE = False
 _MANAGED_STRATA_STATUS: dict[str, str] = {"status": "idle", "message": ""}
+_DESKTOP_CONTROLLER: dict[str, Any] = {}
 
 
 def _set_managed_strata_status(status: str, message: str = "") -> None:
@@ -71,6 +72,29 @@ def _set_managed_strata_status(status: str, message: str = "") -> None:
 def _get_managed_strata_status() -> dict[str, str]:
     with _CLIENT_LOCK:
         return dict(_MANAGED_STRATA_STATUS)
+
+
+def _settings_payload_for_ui(cfg: dict[str, Any]) -> dict[str, Any]:
+    ui_cfg = runtime_config.sanitize_settings_for_ui(cfg)
+    ui_cfg["desktop_runtime"] = _desktop_runtime_info()
+    return ui_cfg
+
+
+def _desktop_runtime_info() -> dict[str, Any]:
+    with _CLIENT_LOCK:
+        ctrl = dict(_DESKTOP_CONTROLLER)
+    owns_fn = ctrl.get("owns_strata_fn")
+    owns = False
+    if callable(owns_fn):
+        try:
+            owns = bool(owns_fn())
+        except Exception:
+            owns = False
+    return {
+        "is_desktop": bool(ctrl.get("is_desktop")),
+        "tray_supported": bool(ctrl.get("tray_supported")),
+        "owns_strata": owns,
+    }
 
 _STREAM_CTX = threading.local()
 
@@ -1397,10 +1421,11 @@ def _active_llm_runtime() -> dict[str, Any]:
     """Return effective LLM provider + harness profile settings (honoring CLI/test _STRATA_URL overrides)."""
     cfg = runtime_config.load_settings(USER_BASE_DIR)
     llm = dict(cfg.get("llm") or {})
-    if _CLI_STRATA_OVERRIDE or (_STRATA_URL.rstrip("/") != DEFAULT_STRATA_URL.rstrip("/")):
-        base_url = _STRATA_URL.rstrip("/")
-    else:
-        base_url = str(llm.get("base_url") or _STRATA_URL).rstrip("/")
+    cfg_base = str(llm.get("base_url") or DEFAULT_STRATA_URL).rstrip("/")
+    if cfg_base.endswith("/v1"):
+        cfg_base = cfg_base[:-3].rstrip("/")
+    url_overridden = bool(_CLI_STRATA_OVERRIDE or (_STRATA_URL.rstrip("/") != DEFAULT_STRATA_URL.rstrip("/")))
+    base_url = _STRATA_URL.rstrip("/") if url_overridden else cfg_base
     if base_url.endswith("/v1"):
         base_url = base_url[:-3].rstrip("/")
     provider_mode = str(cfg.get("provider_mode") or "managed_strata")
@@ -1409,12 +1434,15 @@ def _active_llm_runtime() -> dict[str, Any]:
         harness_profile = "workbench_only"
     is_local = runtime_config.is_loopback_url(base_url)
     use_proxy = bool(llm.get("use_system_proxy", False)) and (not is_local)
+    # P0-04: Never inherit stored API key when CLI/test overrides base_url to a different endpoint host/port!
+    same_netloc = urlparse(base_url).netloc.lower() == urlparse(cfg_base).netloc.lower()
+    api_key = str(llm.get("api_key") or "").strip() if (not url_overridden or same_netloc) else ""
     return {
         "provider_mode": provider_mode,
         "harness_profile": harness_profile,
         "base_url": base_url,
         "model": str(llm.get("model") or DEFAULT_MODEL_NAME).strip() or DEFAULT_MODEL_NAME,
-        "api_key": str(llm.get("api_key") or "").strip(),
+        "api_key": api_key,
         "use_system_proxy": use_proxy,
         "max_tokens": int(llm.get("max_tokens") or DEFAULT_MAX_TOKENS),
         "cloud_cost_round_limit": int(llm.get("cloud_cost_round_limit") or 24),
@@ -11932,7 +11960,9 @@ def _stream_strata_completion(
     if interrupt_event is not None and interrupt_event.is_set():
         raise GenerationInterruptedError("用户打断当前思考并插入新指令")
 
-    url = f"{_STRATA_URL.rstrip('/')}/v1/chat/completions"
+    # P0-04: Capture one immutable runtime snapshot (URL, API key, proxy) for this entire completion & all retries!
+    rt_snapshot = _active_llm_runtime()
+    req_url = f"{rt_snapshot['base_url']}/v1/chat/completions"
     sess_id = str(sess.get("id") or "") if isinstance(sess, dict) else ""
     payload: dict[str, Any] = {
         "model": _get_model_name(),
@@ -11957,19 +11987,17 @@ def _stream_strata_completion(
         payload["penalty_last_n"] = 96
 
     def _open_stream(body_obj: dict[str, Any]):
-        rt_llm = _active_llm_runtime()
-        req_url = url if (_STRATA_URL.rstrip("/") != DEFAULT_STRATA_URL.rstrip("/")) else f"{rt_llm['base_url']}/v1/chat/completions"
         data = json.dumps(body_obj, ensure_ascii=False).encode("utf-8")
         headers = {"Content-Type": "application/json", "Accept": "text/event-stream"}
-        if rt_llm.get("api_key"):
-            headers["Authorization"] = f"Bearer {rt_llm['api_key']}"
+        if rt_snapshot.get("api_key"):
+            headers["Authorization"] = f"Bearer {rt_snapshot['api_key']}"
         req = urllib.request.Request(
             req_url,
             data=data,
             headers=headers,
             method="POST",
         )
-        opener = PROXY_OPENER if rt_llm.get("use_system_proxy") else NO_PROXY_OPENER
+        opener = PROXY_OPENER if rt_snapshot.get("use_system_proxy") else NO_PROXY_OPENER
         _STREAM_CTX.current = {
             "cancel_event": cancel_event,
             "interrupt_event": interrupt_event,
@@ -13479,7 +13507,9 @@ class AgentHTTPHandler(BaseHTTPRequestHandler):
 
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
         if os.environ.get("DLA_VERBOSE") == "1":
-            sys.stderr.write(f"[{dt.datetime.now().strftime('%H:%M:%S')}] {format % args}\n")
+            msg = format % args
+            msg = re.sub(r'([?&]token=)[^&\s"]+', r"\1<redacted>", msg)
+            sys.stderr.write(f"[{dt.datetime.now().strftime('%H:%M:%S')}] {msg}\n")
 
     def _send_json(self, payload: Any, status: int = HTTPStatus.OK) -> None:
         raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -13506,12 +13536,20 @@ class AgentHTTPHandler(BaseHTTPRequestHandler):
         """Enforce loopback Origin CSRF check and optional desktop per-launch session token on /api/*."""
         if not path.startswith("/api/"):
             return True
-        # CSRF defense: reject cross-origin browser requests from non-loopback origins on mutating verbs
+        # CSRF defense: reject cross-origin browser requests from non-loopback origins on mutating verbs;
+        # for /api/desktop/* control endpoints, enforce exact loopback host:port Origin match!
         if self.command in ("POST", "PATCH", "DELETE"):
             origin = str(self.headers.get("Origin") or "").strip()
-            if origin and not runtime_config.is_loopback_url(origin):
-                self._send_json({"ok": False, "error": "Forbidden cross-origin request"}, HTTPStatus.FORBIDDEN)
-                return False
+            if origin:
+                if not runtime_config.is_loopback_url(origin):
+                    self._send_json({"ok": False, "error": "Forbidden cross-origin request"}, HTTPStatus.FORBIDDEN)
+                    return False
+                if path.startswith("/api/desktop/"):
+                    req_host = str(self.headers.get("Host") or "").strip().lower()
+                    orig_netloc = (urlparse(origin).netloc or "").strip().lower()
+                    if req_host and orig_netloc != req_host:
+                        self._send_json({"ok": False, "error": "Forbidden cross-port desktop control request"}, HTTPStatus.FORBIDDEN)
+                        return False
         if not _AUTH_TOKEN:
             return True
         if path == "/api/live":
@@ -13554,7 +13592,7 @@ class AgentHTTPHandler(BaseHTTPRequestHandler):
 
         if path == "/api/settings":
             cfg = runtime_config.load_settings(USER_BASE_DIR)
-            self._send_json({"ok": True, "settings": runtime_config.sanitize_settings_for_ui(cfg)})
+            self._send_json({"ok": True, "settings": _settings_payload_for_ui(cfg)})
             return
 
         if path == "/api/hardware":
@@ -13831,7 +13869,38 @@ class AgentHTTPHandler(BaseHTTPRequestHandler):
                 if not _CLI_STRATA_OVERRIDE:
                     _STRATA_URL = str((saved.get("llm") or {}).get("base_url") or DEFAULT_STRATA_URL).rstrip("/")
                 _MODEL_CACHE["ts"] = 0.0
-                self._send_json({"ok": True, "settings": runtime_config.sanitize_settings_for_ui(saved)})
+                self._send_json({"ok": True, "settings": _settings_payload_for_ui(saved)})
+            except Exception as exc:
+                self._send_json({"ok": False, "error": str(exc)}, HTTPStatus.BAD_REQUEST)
+            return
+        if path == "/api/desktop/close-choice":
+            try:
+                body = self._read_json_body()
+                action = str(body.get("action") or "").strip().lower()
+                raw_rem = body.get("remember", False)
+                if not isinstance(raw_rem, bool):
+                    self._send_json({"ok": False, "error": "remember 字段必须为布尔值"}, HTTPStatus.BAD_REQUEST)
+                    return
+                remember = raw_rem
+                if action not in ("minimize_to_tray", "exit"):
+                    self._send_json({"ok": False, "error": "不支持的关闭动作"}, HTTPStatus.BAD_REQUEST)
+                    return
+                with _CLIENT_LOCK:
+                    ctrl = dict(_DESKTOP_CONTROLLER)
+                if not ctrl.get("is_desktop"):
+                    self._send_json({"ok": False, "error": "当前不是桌面客户端运行模式"}, HTTPStatus.BAD_REQUEST)
+                    return
+                target_fn = ctrl.get("hide_to_tray") if action == "minimize_to_tray" else ctrl.get("exit_app")
+                if action == "minimize_to_tray" and not ctrl.get("tray_supported"):
+                    self._send_json({"ok": False, "error": "当前运行模式不支持最小化到系统托盘"}, HTTPStatus.BAD_REQUEST)
+                    return
+                if not callable(target_fn):
+                    self._send_json({"ok": False, "error": "当前桌面控制器未就绪"}, HTTPStatus.BAD_REQUEST)
+                    return
+                if remember:
+                    runtime_config.save_settings({"desktop": {"close_action": action}}, USER_BASE_DIR)
+                threading.Timer(0.03, target_fn).start()
+                self._send_json({"ok": True, "action": action, "remembered": remember})
             except Exception as exc:
                 self._send_json({"ok": False, "error": str(exc)}, HTTPStatus.BAD_REQUEST)
             return
@@ -13844,14 +13913,14 @@ class AgentHTTPHandler(BaseHTTPRequestHandler):
                 # Transactional: validate & patch server.json FIRST before persisting settings.json!
                 res = runtime_config.apply_strata_server_config(candidate_cfg["strata"])
                 if not res.get("ok"):
-                    res["settings"] = runtime_config.sanitize_settings_for_ui(cur_cfg)
+                    res["settings"] = _settings_payload_for_ui(cur_cfg)
                     self._send_json(res, HTTPStatus.BAD_REQUEST)
                     return
                 saved = runtime_config.save_settings({"strata": strata_patch}, USER_BASE_DIR)
                 if not _CLI_STRATA_OVERRIDE and saved.get("provider_mode") == "managed_strata":
                     _STRATA_URL = str((saved.get("llm") or {}).get("base_url") or DEFAULT_STRATA_URL).rstrip("/")
                 _MODEL_CACHE["ts"] = 0.0
-                res["settings"] = runtime_config.sanitize_settings_for_ui(saved)
+                res["settings"] = _settings_payload_for_ui(saved)
                 self._send_json(res, HTTPStatus.OK)
             except Exception as exc:
                 self._send_json({"ok": False, "error": str(exc)}, HTTPStatus.BAD_REQUEST)
@@ -19173,6 +19242,8 @@ def _update_strata_lease_file(
                 users.append(my_pid)
             if owns_strata and my_pid not in owners:
                 owners.append(my_pid)
+            if owns_strata:
+                data["managed"] = True
             if cmd_path:
                 data["cmd"] = cmd_path
                 data["profile"] = profile
@@ -19186,8 +19257,10 @@ def _update_strata_lease_file(
             return True
 
         if action in ("release", "release_and_stop"):
-            # Require verifiable recorded ownership in the lease table (fail-safe if lease vanished/rebuilt)
-            had_owner = my_pid in owners
+            # Require verifiable recorded ownership or inherited managed-Strata responsibility when last user exits
+            had_owner = (my_pid in owners) or bool(data.get("managed"))
+            eff_cmd = cmd_path or str(data.get("cmd") or "")
+            eff_profile = profile or str(data.get("profile") or "128k")
             users = [p for p in users if p != my_pid]
             owners = [p for p in owners if p != my_pid]
             data["users"] = users
@@ -19201,40 +19274,73 @@ def _update_strata_lease_file(
             except OSError:
                 return False
             should_stop = bool(had_owner and len(users) == 0 and len(owners) == 0)
-            if action == "release_and_stop" and should_stop and cmd_path:
+            if action == "release_and_stop" and should_stop and eff_cmd:
                 stopper = stop_fn if callable(stop_fn) else _stop_strata_runtime
-                stopper(cmd_path, profile)
+                stopper(eff_cmd, eff_profile)
             return should_stop
 
         return False
 
 
-def _start_strata_runtime(cmd_path: str, profile: str = "128k", timeout: float = 120.0) -> tuple[bool, str]:
-    """Silently start managed local Strata runtime via trusted local launcher script without console windows."""
+def _start_strata_runtime(
+    cmd_path: str,
+    profile: str = "128k",
+    timeout: float = 120.0,
+    cancel_event: threading.Event | None = None,
+) -> tuple[bool, str]:
+    """Silently start managed local Strata runtime via trusted local launcher script (interruptible via cancel_event)."""
     if not cmd_path:
         return False, "未配置本地 Strata 启动脚本"
     p = Path(cmd_path)
     if not p.is_file():
         return False, f"找不到本地 Strata 启动脚本: {p}"
+    proc: subprocess.Popen[Any] | None = None
     try:
+        if cancel_event is not None and cancel_event.is_set():
+            return False, "已取消启动"
         kwargs: dict[str, Any] = {
             "stdin": subprocess.DEVNULL,
             "stdout": subprocess.DEVNULL,
             "stderr": subprocess.DEVNULL,
-            "timeout": max(15.0, float(timeout)),
         }
         if os.name == "nt":
             kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
             cmd = ["cmd.exe", "/c", str(p), "start", str(profile or "128k")]
         else:
             cmd = [str(p), "start", str(profile or "128k")]
-        res = subprocess.run(cmd, **kwargs)
-        if res.returncode == 0:
-            return True, ""
-        return False, f"Strata 启动脚本退出码 {res.returncode}"
-    except subprocess.TimeoutExpired:
-        return False, "Strata 启动超时"
+        proc = subprocess.Popen(cmd, **kwargs)
+        deadline = time.monotonic() + max(15.0, float(timeout))
+        while True:
+            rc = proc.poll()
+            if rc is not None:
+                return (True, "") if rc == 0 else (False, f"Strata 启动脚本退出码 {rc}")
+            if cancel_event is not None and cancel_event.is_set():
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=5.0)
+                except Exception:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+                return False, "已取消启动"
+            if time.monotonic() >= deadline:
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=5.0)
+                except Exception:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+                return False, "Strata 启动超时"
+            time.sleep(0.25)
     except Exception as exc:
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.kill()
+            except Exception:
+                pass
         return False, f"Strata 启动失败: {exc}"
 
 

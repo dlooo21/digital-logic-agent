@@ -1,7 +1,0 @@
-# Privacy & Local-First Policy
-
-- **100% Offline-First Core**: The desktop workbench, chip catalog, ERC checker, digital simulator, logic verifier, SVG schematic/waveform renderer, and breadboard wiring generator run completely locally on your machine with **zero telemetry, zero analytics, and zero external CDN requests**.
-- **Local Model Traffic**: When running with local Strata or any local OpenAI-compatible server on `127.0.0.1` / `localhost`, all requests bypass system HTTP proxies and never leave your machine.
-- **Manual-Only Update Checks**: The "Check for Updates" button queries GitHub Releases **only when you explicitly click it**. No background update polling runs silently.
-- **Optional Cloud APIs**: Cloud API integration is strictly opt-in. If you explicitly configure an external cloud endpoint and API key in Settings, your prompts, netlists, and any attached files for that session will be sent to your chosen provider. API keys are saved locally in your OS user profile `settings.json` (plain local file, masked as `********` in the UI, and automatically cleared when switching endpoints or returning to managed local Strata mode).
-- **User Data Location**: In desktop mode, sessions, custom chips, settings, and exported files are stored exclusively in your OS user data directory (`%APPDATA%\DigitalLogicAgent` on Windows, `~/Library/Application Support/DigitalLogicAgent` on macOS).
