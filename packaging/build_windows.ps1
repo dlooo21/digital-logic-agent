@@ -1,0 +1,43 @@
+# Build standalone Windows x64 Desktop Application (DigitalLogicAgent.exe)
+# Usage: pwsh -File packaging/build_windows.ps1 [-OneFile]
+param(
+    [switch]$OneFile
+)
+$ErrorActionPreference = "Stop"
+$RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
+Push-Location $RepoRoot
+try {
+    $py = if ($env:BUILD_PYTHON) { $env:BUILD_PYTHON } else { "python" }
+    $modeFlag = if ($OneFile) { "--onefile" } else { "--onedir" }
+    & $py -m PyInstaller `
+        --noconfirm `
+        --clean `
+        --windowed `
+        $modeFlag `
+        --name "DigitalLogicAgent" `
+        --add-data "web/index.html;web" `
+        --add-data "LICENSE;." `
+        --add-data "THIRD_PARTY_NOTICES.md;." `
+        --add-data "PRIVACY.md;." `
+        --collect-all "webview" `
+        --collect-all "pythonnet" `
+        --collect-all "clr_loader" `
+        --hidden-import "webview" `
+        --hidden-import "clr" `
+        --hidden-import "chips" `
+        --hidden-import "simulator" `
+        --hidden-import "logic_verifier" `
+        --hidden-import "comb_synth" `
+        --hidden-import "seq_synth" `
+        --hidden-import "netlist_analysis" `
+        --hidden-import "structural_verilog" `
+        --hidden-import "verilog_cross_sim" `
+        --hidden-import "svg_renderer" `
+        --hidden-import "prompts" `
+        --hidden-import "user_store" `
+        --hidden-import "runtime_config" `
+        desktop_app.py
+    Write-Host "[OK] Built Windows desktop app under $RepoRoot\dist\DigitalLogicAgent"
+} finally {
+    Pop-Location
+}

@@ -1,0 +1,11 @@
+__pycache__/
+*.py[cod]
+build/
+dist/
+*.spec
+outputs/
+data/
+.strata_lease.json
+*.tmp.*
+.r*-backup/
+/runtime/iverilog/
