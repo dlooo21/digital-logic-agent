@@ -15763,6 +15763,49 @@ class TestDesktopRuntimeConfigAndSettings(unittest.TestCase):
             self.assertFalse(updated["vision"]["gpu"])
             self.assertEqual(updated["env"]["STRATA_RAM_KEEP_GIB"], "5")
 
+    def test_desktop_sidecar_config_and_settings_modal_regression(self):
+        import tempfile
+        import runtime_config
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            self.assertEqual(runtime_config.load_desktop_sidecar_config(root), {})
+            (root / "desktop_config.json").write_text("{bad json", encoding="utf-8")
+            self.assertEqual(runtime_config.load_desktop_sidecar_config(root), {})
+            (root / "desktop_config.json").write_text(
+                json.dumps({
+                    "data_dir": str(root / "portable_data"),
+                    "auto_start_strata": True,
+                    "managed_strata_cmd": str(root / "start.cmd"),
+                    "managed_strata_profile": "128k",
+                }),
+                encoding="utf-8",
+            )
+            loaded = runtime_config.load_desktop_sidecar_config(root)
+            self.assertEqual(loaded["data_dir"], str(root / "portable_data"))
+            self.assertTrue(loaded["auto_start_strata"])
+            self.assertEqual(loaded["managed_strata_profile"], "128k")
+
+        # Frontend regression: Settings modal MUST NOT call undefined openModal()
+        html = (PROJECT_ROOT / "web" / "index.html").read_text(encoding="utf-8")
+        self.assertNotIn("openModal(", html)
+        self.assertIn('$("settingsModal").classList.add("open")', html)
+        self.assertIn('d.strata_status === "starting"', html)
+
+        # Health endpoint surfaces "starting" while managed local Strata is warming up
+        old_ms = app._get_managed_strata_status()
+        old_url = app._STRATA_URL
+        try:
+            app._STRATA_URL = "http://127.0.0.1:1"
+            app._set_managed_strata_status("starting", "正在后台静默启动本地 Strata...")
+            with patch.object(app, "_http_get_json", side_effect=ConnectionRefusedError("starting")):
+                h = app._check_strata_health(force=True)
+            self.assertEqual(h["strata_status"], "starting")
+            self.assertFalse(h["strata_ready"])
+        finally:
+            app._STRATA_URL = old_url
+            app._set_managed_strata_status(old_ms.get("status", "idle"), old_ms.get("message", ""))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

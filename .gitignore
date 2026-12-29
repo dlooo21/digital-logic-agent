@@ -9,3 +9,4 @@ data/
 *.tmp.*
 .r*-backup/
 /runtime/iverilog/
+desktop_config.json

@@ -1,13 +1,14 @@
 # Build standalone Windows x64 Desktop Application (DigitalLogicAgent.exe)
-# Usage: pwsh -File packaging/build_windows.ps1 [-OneFile]
+# Usage: pwsh -File packaging/build_windows.ps1 [-OneFile] [-PythonExe <path>]
 param(
-    [switch]$OneFile
+    [switch]$OneFile,
+    [string]$PythonExe = ""
 )
 $ErrorActionPreference = "Stop"
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 Push-Location $RepoRoot
 try {
-    $py = if ($env:BUILD_PYTHON) { $env:BUILD_PYTHON } else { "python" }
+    $py = if ($PythonExe) { $PythonExe } elseif ($env:BUILD_PYTHON) { $env:BUILD_PYTHON } else { "python" }
     $modeFlag = if ($OneFile) { "--onefile" } else { "--onedir" }
     & $py -m PyInstaller `
         --noconfirm `
@@ -37,6 +38,9 @@ try {
         --hidden-import "user_store" `
         --hidden-import "runtime_config" `
         desktop_app.py
+    if ($LASTEXITCODE -ne 0) {
+        throw "PyInstaller failed with exit code $LASTEXITCODE"
+    }
     Write-Host "[OK] Built Windows desktop app under $RepoRoot\dist\DigitalLogicAgent"
 } finally {
     Pop-Location

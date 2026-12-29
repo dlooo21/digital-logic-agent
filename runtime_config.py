@@ -108,6 +108,38 @@ def resolve_install_dir() -> Path:
     return Path(__file__).resolve().parent
 
 
+def load_desktop_sidecar_config(install_dir: Path | None = None) -> dict[str, Any]:
+    """Read optional local-disk-only desktop_config.json next to the executable.
+
+    Security boundary: NEVER writable via HTTP APIs; allows portable/local desktop builds
+    to point at an existing user data directory or opt into silent managed Strata launch
+    without hardcoding machine-specific paths into source code.
+    """
+    root = install_dir or resolve_install_dir()
+    cfg_path = root / "desktop_config.json"
+    if not cfg_path.is_file():
+        return {}
+    try:
+        raw = json.loads(cfg_path.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            return {}
+        out: dict[str, Any] = {}
+        data_dir = str(raw.get("data_dir") or "").strip()
+        if data_dir:
+            out["data_dir"] = data_dir
+        if isinstance(raw.get("auto_start_strata"), bool):
+            out["auto_start_strata"] = raw["auto_start_strata"]
+        cmd_path = str(raw.get("managed_strata_cmd") or "").strip()
+        if cmd_path:
+            out["managed_strata_cmd"] = cmd_path
+        profile = str(raw.get("managed_strata_profile") or "").strip()
+        if profile:
+            out["managed_strata_profile"] = profile
+        return out
+    except Exception:
+        return {}
+
+
 def resolve_user_base_dir(app_dir: Path | None = None) -> Path:
     """Resolve persistent writable user data root (OS AppData in desktop mode, repo dir in dev mode)."""
     env_dir = str(os.environ.get("DLA_DATA_DIR") or "").strip()

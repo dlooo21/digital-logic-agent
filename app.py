@@ -59,6 +59,18 @@ import user_store  # noqa: E402
 
 _AUTH_TOKEN = ""
 _CLI_STRATA_OVERRIDE = False
+_MANAGED_STRATA_STATUS: dict[str, str] = {"status": "idle", "message": ""}
+
+
+def _set_managed_strata_status(status: str, message: str = "") -> None:
+    with _CLIENT_LOCK:
+        _MANAGED_STRATA_STATUS["status"] = str(status or "idle")
+        _MANAGED_STRATA_STATUS["message"] = str(message or "")
+
+
+def _get_managed_strata_status() -> dict[str, str]:
+    with _CLIENT_LOCK:
+        return dict(_MANAGED_STRATA_STATUS)
 
 _STREAM_CTX = threading.local()
 
@@ -1536,6 +1548,20 @@ def _check_strata_health(force: bool = False) -> dict[str, Any]:
                 "app_version": runtime_config.APP_VERSION,
                 "chip_count": chip_count,
                 "error": "",
+            }
+        ms_state = _get_managed_strata_status()
+        if rt["provider_mode"] == "managed_strata" and ms_state.get("status") == "starting":
+            return {
+                "ok": True,
+                "strata_ready": False,
+                "strata_status": "starting",
+                "provider_mode": rt["provider_mode"],
+                "harness_profile": rt["harness_profile"],
+                "strata_url": active_url,
+                "model_name": rt["model"] or _MODEL_CACHE.get("name", DEFAULT_MODEL_NAME),
+                "app_version": runtime_config.APP_VERSION,
+                "chip_count": chip_count,
+                "error": ms_state.get("message") or "正在后台启动本地 Strata...",
             }
         return {
             "ok": True,
@@ -19181,6 +19207,35 @@ def _update_strata_lease_file(
             return should_stop
 
         return False
+
+
+def _start_strata_runtime(cmd_path: str, profile: str = "128k", timeout: float = 120.0) -> tuple[bool, str]:
+    """Silently start managed local Strata runtime via trusted local launcher script without console windows."""
+    if not cmd_path:
+        return False, "未配置本地 Strata 启动脚本"
+    p = Path(cmd_path)
+    if not p.is_file():
+        return False, f"找不到本地 Strata 启动脚本: {p}"
+    try:
+        kwargs: dict[str, Any] = {
+            "stdin": subprocess.DEVNULL,
+            "stdout": subprocess.DEVNULL,
+            "stderr": subprocess.DEVNULL,
+            "timeout": max(15.0, float(timeout)),
+        }
+        if os.name == "nt":
+            kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+            cmd = ["cmd.exe", "/c", str(p), "start", str(profile or "128k")]
+        else:
+            cmd = [str(p), "start", str(profile or "128k")]
+        res = subprocess.run(cmd, **kwargs)
+        if res.returncode == 0:
+            return True, ""
+        return False, f"Strata 启动脚本退出码 {res.returncode}"
+    except subprocess.TimeoutExpired:
+        return False, "Strata 启动超时"
+    except Exception as exc:
+        return False, f"Strata 启动失败: {exc}"
 
 
 def _stop_strata_runtime(cmd_path: str, profile: str = "128k") -> bool:

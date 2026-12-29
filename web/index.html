@@ -173,6 +173,11 @@
       box-shadow: 0 0 0 3px var(--err-soft);
     }
 
+    .dot.warn {
+      background: var(--warn);
+      box-shadow: 0 0 0 3px var(--warn-soft);
+    }
+
     .btn {
       display: inline-flex;
       align-items: center;
@@ -2820,6 +2825,15 @@
       if (d.strata_status === "workbench_only") {
         dot.className = "dot ok";
         txt.textContent = `纯工作台模式 · ${d.chip_count} 芯片`;
+      } else if (d.strata_status === "starting") {
+        dot.className = "dot warn";
+        txt.textContent = `本地 Strata 启动中… · ${d.chip_count} 芯片`;
+        if (!window._dlaFastHealthTimer) {
+          window._dlaFastHealthTimer = setTimeout(() => {
+            window._dlaFastHealthTimer = null;
+            checkHealth();
+          }, 3000);
+        }
       } else if (d.strata_ready) {
         dot.className = "dot ok";
         const tag = d.provider_mode === "cloud" ? "云端就绪" : "模型在线";
@@ -2872,7 +2886,7 @@
   }
 
   async function openSettingsModal() {
-    openModal("settingsModal");
+    $("settingsModal").classList.add("open");
     try {
       const r = await fetch("/api/settings");
       const d = await r.json();
@@ -2946,16 +2960,17 @@
     };
   }
 
-  async function submitStrataParams(restartAndVerify) {
-    const btn = restartAndVerify ? $("applyRestartStrataBtn") : $("saveStrataOnlyBtn");
+  async function submitStrataParams() {
+    const btn = $("saveStrataOnlyBtn");
+    if (!btn) return;
     const origTxt = btn.textContent;
     btn.disabled = true;
-    btn.textContent = restartAndVerify ? "重启验证中..." : "保存中...";
+    btn.textContent = "保存中...";
     try {
       const r = await fetch("/api/strata/apply", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ strata: collectStrataPayload(), restart_and_verify: restartAndVerify }),
+        body: JSON.stringify({ strata: collectStrataPayload() }),
       });
       const d = await r.json();
       if (d.settings) fillSettingsForm(d.settings);
@@ -2969,8 +2984,7 @@
       btn.textContent = origTxt;
     }
   }
-  if ($("saveStrataOnlyBtn")) $("saveStrataOnlyBtn").onclick = () => submitStrataParams(false);
-  if ($("applyRestartStrataBtn")) $("applyRestartStrataBtn").onclick = () => submitStrataParams(true);
+  if ($("saveStrataOnlyBtn")) $("saveStrataOnlyBtn").onclick = () => submitStrataParams();
 
   if ($("probeHardwareBtn")) {
     $("probeHardwareBtn").onclick = async () => {
@@ -7021,6 +7035,7 @@
     { cmd: "/save", desc: "导出当前电路成果到 outputs\\（需有成果并二次确认）" },
     { cmd: "/chips", desc: "打开 31 器件芯片库与引脚速查" },
     { cmd: "/templates", desc: "打开课程实验规范模板" },
+    { cmd: "/settings", desc: "打开设置、Strata 参数调优与手动检查更新" },
     { cmd: "/effort", desc: "切换思考深度：/effort auto | low | high" },
     { cmd: "/clear-eda", desc: "清空右侧工作区原理图/仿真预览" },
     { cmd: "/help", desc: "显示全部可用斜杠指令说明" },
@@ -7098,6 +7113,7 @@
     if (cmd === "/save") { await runSaveWithConfirm(); return true; }
     if (cmd === "/chips") { $("openChipsBtn").click(); return true; }
     if (cmd === "/templates") { $("openTplBtn").click(); return true; }
+    if (cmd === "/settings") { openSettingsModal(); return true; }
     if (cmd === "/clear-eda") { clearEdaViewOnly(); showToast("已清空右侧工作区预览"); return true; }
     if (cmd === "/effort") {
       if (arg === "medium") {
