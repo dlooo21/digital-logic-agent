@@ -216,6 +216,16 @@ def audit_directory(root: Path, platform_name: str) -> list[str]:
     for p in sorted(root.rglob("*")):
         rel = p.relative_to(root).as_posix()
         head = None
+        # PyInstaller provides relative aliases for the two CPython OpenSSL libraries.
+        # The backing files are audited separately in the same app's Frameworks.
+        if (platform_name == "macos" and p.is_symlink()
+                and _strip_macos_app_prefix(rel) in (
+                    "Contents/Resources/libcrypto.3.dylib", "Contents/Resources/libssl.3.dylib")):
+            target = p.parent.parent / "Frameworks" / p.name
+            if (p.readlink() == Path("..", "Frameworks", p.name) and target.is_file()
+                    and not target.is_symlink() and not target.parent.is_symlink()
+                    and target.resolve().is_relative_to(root.resolve())):
+                continue
         if platform_name == "macos" and p.is_file() and not p.is_symlink():
             try:
                 with p.open("rb") as fh:

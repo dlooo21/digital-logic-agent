@@ -16,7 +16,7 @@ PYTHON_BIN="${BUILD_PYTHON:-python3}"
   --add-data "web/index.html:web" \
   --add-data "LICENSE:." \
   --add-data "THIRD_PARTY_NOTICES.md:." \
-  --collect-all "webview" \
+  --hidden-import "webview.platforms.cocoa" \
   --hidden-import "webview" \
   --hidden-import "chips" \
   --hidden-import "simulator" \

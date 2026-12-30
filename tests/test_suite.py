@@ -17654,6 +17654,19 @@ class TestRound27AcceptanceSemantics(unittest.TestCase):
             (mac_clean / "Contents" / "MacOS" / "DigitalLogicAgent").write_bytes(b"\xcf\xfa\xed\xfeAAAA")
             (mac_clean / "Contents" / "Frameworks" / "libpython3.12.dylib").write_bytes(b"\xcf\xfa\xed\xfeBBBB")
             self.assertEqual(aud.audit_directory(mac_clean, "macos"), [])
+            if sys.platform == "darwin":
+                alias = mac_clean / "Contents" / "Resources" / "libssl.3.dylib"
+                alias.parent.mkdir(exist_ok=True)
+                real = mac_clean / "Contents" / "Frameworks" / alias.name
+                real.write_bytes(b"test")
+                alias.symlink_to("../Frameworks/" + alias.name)
+                self.assertEqual(aud.audit_directory(mac_clean, "macos"), [])
+                alias.unlink()
+                alias.symlink_to("../Frameworks/missing.dylib")
+                self.assertTrue(aud.audit_directory(mac_clean, "macos"))
+                alias.unlink()
+                alias.write_bytes(b"not an alias")
+                self.assertTrue(aud.audit_directory(mac_clean, "macos"))
             mac_dirty = root / "Dirty.app"
             (mac_dirty / "Contents" / "Resources").mkdir(parents=True)
             (mac_dirty / "Contents" / "Resources" / "sneaky.dylib").write_bytes(b"\xcf\xfa\xed\xfeCCCC")
