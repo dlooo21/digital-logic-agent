@@ -18725,6 +18725,11 @@ class TestSvgRoutingSwitchAndFactCardUI(unittest.TestCase):
         html_path = Path(__file__).resolve().parent.parent / "web" / "index.html"
         html_txt = html_path.read_text(encoding="utf-8")
         self.assertIn("function _renderFactCardHtml(", html_txt)
+        def card_rule(name):
+            return re.search(r"\.fact-card-" + name + r"\s*\{([^}]+)\}", html_txt).group(1)
+        self.assertIn("flex-wrap: wrap", card_rule("item"))
+        self.assertIn("white-space: normal", card_rule("key"))
+        self.assertIn("min(22em, 100%)", card_rule("val"))
         self.assertIn("【系统自动核验事实卡", html_txt)
         for cls in (".fact-card", ".fact-card.is-pass", ".fact-card.is-warn", ".fact-card.is-fail", ".fact-card-head", ".fact-card-key"):
             self.assertIn(cls, html_txt)
