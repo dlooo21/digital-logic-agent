@@ -10899,7 +10899,7 @@ class TestRound18AdversarialPhysicsClosure(unittest.TestCase):
             sess,
         )
         self.assertTrue(res_ok["ok"], res_ok)
-        ev_recs = sess.get("verified_output_sequence_evidence", {}).get(app._canonical_netlist_fp(nl), [])
+        ev_recs = app._get_scoped_pos_list(sess.get("verified_output_sequence_evidence"), sess, app._canonical_netlist_fp(nl))
         self.assertTrue(any(e.get("expected") == "11001010" and e.get("sampling") == "contiguous" and e.get("matched_run_ticks") == list(range(8, 16)) for e in ev_recs))
 
     def test_r18_p1_01_02_when_inputs_normalization_and_offset_inconclusive(self):
@@ -11472,7 +11472,7 @@ class TestRound181ObligationSafety(unittest.TestCase):
         return app._execute_tool("render_schematic", {}, self.session)[0]["ok"]
 
     def test_incremental_horizon_and_inconclusive_render_latch(self):
-        self.assertFalse(self.simulate([self.sequence], vectors=[{"x": 1}] * 16)["ok"])
+        self.assertFalse(self.simulate([self.sequence], vectors=[{"x": 1}] * 8 + [{"x": 0}] * 8)["ok"])
         for cycles in (8, 16):
             result = self.simulate([self.sequence, {"type": "self_start", "expected": True}], cycles,
                                    check_self_start=False,
@@ -11820,8 +11820,15 @@ class TestRound19NoopCycleAndVectorDiagnostics(unittest.TestCase):
         stalled = [("patch_netlist", {"connect": [{"net": "Y", "nodes": [f"Missing{idx}.Q"]}]}) for idx in range(8)]
         productive = [("patch_netlist", {"title": f"Change {idx}", "auto_sim": False}) for idx in range(4)]
         self.worker(productive + stalled, empty=True)
-        nudges = [idx for idx, item in enumerate(self.sess["round_telemetry"]) if item["nudge_kind"] == "empty_stalled"]
-        self.assertEqual(nudges, [7, 11])
+        tel = self.sess["round_telemetry"]
+        nudges = [idx for idx, item in enumerate(tel) if item["nudge_kind"] == "empty_stalled"]
+        borrows = [idx for idx, item in enumerate(tel) if item.get("empty_think_deep_borrow")]
+        # 4 blind EMPTY writes alone do NOT fire (rounds 0..4 stay clean), then 1st stalled error completes streak=3
+        # and R29 fires synchronized factual nudge + 2-round api_effort="high" wake-up window (board cap 6): [5,6,8,9,11,12]
+        self.assertEqual(nudges, [5, 8, 11])
+        self.assertEqual(borrows, [5, 6, 8, 9, 11, 12])
+        for bi in borrows:
+            self.assertEqual(tel[bi]["api_effort"], "high")
 
 
 class TestRound20ProbesAndSeqModules(unittest.TestCase):
@@ -13090,19 +13097,22 @@ class TestRound22PeriodDiagnosticsAndBatchPinConflicts(unittest.TestCase):
         )
         self.assertFalse(r_m8_2["ok"], "Mod-8 counter task MUST NOT bypass period=8 via model correction!")
 
-        # 4.5: Lab 5 requirements (div-4 / up-counter / 4-lamp 3-on-1-off right-shift) MUST be classified as requirement!
+        # 4.5: Lab 5 requirements (div-4 / up-counter / 4-lamp 3-on-1-off right-shift) MUST be classified as requirement
+        # strictly within their own subtask scopes (R27: no cross-subtask leakage into sub_1)!
         sid_l5 = "ut_t4_l5_" + uuid.uuid4().hex[:6]
         sess_l5 = app._get_session(sid_l5)
         self.addCleanup(app._delete_session, sid_l5)
         exp5_tpl = next(t for t in prompts.LAB_TEMPLATES if t["id"] == "exp5")
         app._sync_task_checklist(sess_l5, exp5_tpl["summary"])
-        for a_chk in (
-            {"type": "period", "expected": 4},
-            {"type": "output_sequence", "output": "Q1", "expected": "0011"},
-            {"type": "state_sequence", "expected": ["00", "01", "10", "11"]},
-            {"type": "reg_range", "reg": "U1", "min": 0, "max": 3},
+        # sub_1 is RS debounce only -> period/counter assertions belong to sub_2, NOT leaked into sub_1
+        self.assertEqual(app._classify_assertion_source({"type": "period", "expected": 4}, sess_l5, scope_id="sub_1"), "model")
+        for a_chk, sc_id in (
+            ({"type": "period", "expected": 4}, "sub_2"),
+            ({"type": "output_sequence", "output": "Q1", "expected": "0011"}, "sub_2"),
+            ({"type": "state_sequence", "expected": ["00", "01", "10", "11"]}, "sub_3"),
+            ({"type": "reg_range", "reg": "U1", "min": 0, "max": 3}, "sub_2"),
         ):
-            self.assertEqual(app._classify_assertion_source(a_chk, sess_l5), "requirement", a_chk)
+            self.assertEqual(app._classify_assertion_source(a_chk, sess_l5, scope_id=sc_id), "requirement", (a_chk, sc_id))
 
         # 4.6: Legacy obligation without 'source' field defaults to 'requirement' -> blocked!
         self.assertIsNone(
@@ -14619,8 +14629,8 @@ class TestRound24StructuralVerilogHalfCycleAndCrossSim(unittest.TestCase):
         self.assertEqual(sess_ok["agent_health"]["empty_think_recovery_nudges"], 0)
         self.assertEqual(sess_ok["agent_health"]["empty_think_deep_borrows"], 0)
 
-        # 2) Consecutive unproductive EMPTY write errors in auto -> Tier 1 factual nudge (no "输出思维链")
-        #    + Tier 2 deep budget borrow (6144, api_effort="low") capped at 2 per task_epoch, ZERO forced compaction!
+        # 2) Consecutive unproductive EMPTY write errors in auto -> R28 synchronized Tier 1 factual nudge (no "输出思维链")
+        #    + Tier 2 single-round api_effort="high" wake-up pulse (4096 cap, drops right back to "low" next round), ZERO forced compaction!
         sid_st = "ut_r242_emp_st_" + uuid.uuid4().hex[:6]
         sess_st = app._get_session(sid_st)
         self.addCleanup(app._delete_session, sid_st)
@@ -14637,13 +14647,16 @@ class TestRound24StructuralVerilogHalfCycleAndCrossSim(unittest.TestCase):
         tel_st = sess_st["round_telemetry"]
         nudge_rounds = [i for i, t in enumerate(tel_st) if t.get("nudge_kind") == "empty_stalled"]
         borrow_rounds = [i for i, t in enumerate(tel_st) if t.get("empty_think_deep_borrow")]
-        self.assertEqual(nudge_rounds, [3, 7, 11], tel_st)
-        self.assertEqual(borrow_rounds, [4, 8], tel_st)
-        self.assertEqual(sess_st["agent_health"]["empty_think_deep_borrows"], 2)
+        self.assertEqual(nudge_rounds, [3, 6, 9], tel_st)
+        self.assertEqual(borrow_rounds, [3, 4, 6, 7, 9, 10], tel_st)
+        self.assertEqual(sess_st["agent_health"]["empty_think_deep_borrows"], 6)
         for bi in borrow_rounds:
             self.assertEqual(tel_st[bi]["stage"], "deep")
-            self.assertEqual(tel_st[bi]["reasoning_budget_tokens"], 6144)
-            self.assertEqual(tel_st[bi]["api_effort"], "low")
+            self.assertEqual(tel_st[bi]["reasoning_budget_tokens"], 2048)
+            self.assertEqual(tel_st[bi]["api_effort"], "high")
+        # Between 2-round windows, effort drops back to "low" (rounds 5 and 8)
+        self.assertEqual(tel_st[5]["api_effort"], "low")
+        self.assertEqual(tel_st[8]["api_effort"], "low")
         # Verify Tier 1 factual nudge mentions rev & error and NEVER tells the model to output chain-of-thought!
         nudge_msg = bodies_st[nudge_rounds[0]]["messages"][-1]["content"]
         self.assertIn("事实纠偏", nudge_msg)
@@ -14651,6 +14664,31 @@ class TestRound24StructuralVerilogHalfCycleAndCrossSim(unittest.TestCase):
         self.assertNotIn("思维链", nudge_msg)
         # Verify ZERO forced compaction!
         self.assertFalse(any(t.get("compacted") for t in tel_st))
+
+        # 2b) Once a single-round api_effort="high" wake-up pulse restores HEALTHY thinking, streak resets & effort drops to "low"
+        sid_wake = "ut_r28_emp_wake_" + uuid.uuid4().hex[:6]
+        sess_wake = app._get_session(sid_wake)
+        self.addCleanup(app._delete_session, sid_wake)
+        wake_replies = [
+            mk_sse(reasoning="", reasoning_tokens=1, tool_calls=[{"index": 0, "id": f"wbad{i}", "function": {"name": "patch_netlist", "arguments": json.dumps({"connect": [{"net": "Y", "nodes": [f"MissingW{i}.Q"]}]})}}])
+            for i in range(3)
+        ] + [
+            mk_sse(
+                reasoning="先检查网表，尚未添加器件，现在先放置触发器 U1A 再连线。",
+                reasoning_tokens=48,
+                tool_calls=[{"index": 0, "id": "wok1", "function": {"name": "patch_netlist", "arguments": json.dumps({"title": "W1", "add_components": [{"id": "U1A", "chip": "74HC74", "unit": "A"}], "auto_sim": False})}}],
+            ),
+            mk_sse(content="已按分析放置器件，是否继续？", reasoning="已完成初步放置，等待确认。", reasoning_tokens=20),
+        ]
+        run_wake, _ = TestRound12RuntimeControls._run_worker(self, sess=sess_wake, user_message="继续接线", replies=wake_replies, reasoning_effort="auto")
+        self.assertEqual(run_wake["status"], "completed")
+        tel_wake = sess_wake["round_telemetry"]
+        self.assertEqual(tel_wake[3]["api_effort"], "high")
+        self.assertTrue(tel_wake[3]["empty_think_deep_borrow"])
+        self.assertEqual(tel_wake[3]["actionable_empty_think_streak"], 0)
+        # Round 4 is the 2nd round of the 2-round recovery window (allows patch + verify under high, then closes on stop)
+        self.assertEqual(tel_wake[4]["api_effort"], "high")
+        self.assertEqual(sess_wake["agent_health"]["empty_think_deep_borrows"], 2)
 
         # 3) Manual reasoning_effort="low" MUST NOT be altered by empty-think recovery!
         sid_man = "ut_r242_emp_man_" + uuid.uuid4().hex[:6]
@@ -14710,7 +14748,8 @@ class TestRound24StructuralVerilogHalfCycleAndCrossSim(unittest.TestCase):
         self.assertFalse(p_extra["matches_builtin"])
         self.assertEqual(p_extra.get("extra_half_cycles"), [2])
 
-        # P1-02: Readonly/lookup round MUST break actionable_empty_think_streak (NEVER carry over or re-trigger deep borrow!)
+        # P1-02 + R29: Fresh non-sim readonly/lookup FREEZES actionable_empty_think_streak (neither triggers alone nor
+        # wipes prior consecutive failures!), so 2 fails + 2 fresh lookups do NOT trigger yet, while the 3rd fail DOES!
         sid_ro = "ut_r242_ro_brk_" + uuid.uuid4().hex[:6]
         sess_ro = app._get_session(sid_ro)
         self.addCleanup(app._delete_session, sid_ro)
@@ -14719,15 +14758,39 @@ class TestRound24StructuralVerilogHalfCycleAndCrossSim(unittest.TestCase):
             mk_sse(reasoning="", reasoning_tokens=1, tool_calls=[{"index": 0, "id": "b1", "function": {"name": "patch_netlist", "arguments": json.dumps({"connect": [{"net": "Y", "nodes": ["M1.Q"]}]})}}]),
             mk_sse(reasoning="", reasoning_tokens=1, tool_calls=[{"index": 0, "id": "b2", "function": {"name": "patch_netlist", "arguments": json.dumps({"connect": [{"net": "Y", "nodes": ["M2.Q"]}]})}}]),
             mk_sse(reasoning="", reasoning_tokens=1, tool_calls=[{"index": 0, "id": "lk1", "function": {"name": "lookup_chip", "arguments": '{"queries":["74HC00"]}'}}]),
-            mk_sse(reasoning="", reasoning_tokens=1, tool_calls=[{"index": 0, "id": "lk2", "function": {"name": "lookup_chip", "arguments": '{"queries":["74HC00"]}'}}]),  # duplicate readonly!
-            mk_sse(reasoning="", reasoning_tokens=1, tool_calls=[{"index": 0, "id": "b3", "function": {"name": "patch_netlist", "arguments": json.dumps({"connect": [{"net": "Y", "nodes": ["M3.Q"]}]})}}]),
-            mk_sse(reasoning="", reasoning_tokens=1, tool_calls=[{"index": 0, "id": "b4", "function": {"name": "patch_netlist", "arguments": json.dumps({"connect": [{"net": "Y", "nodes": ["M4.Q"]}]})}}]),
-            mk_sse(content="已核对，是否继续？", reasoning="", reasoning_tokens=1),
+            mk_sse(reasoning="", reasoning_tokens=1, tool_calls=[{"index": 0, "id": "lk2", "function": {"name": "lookup_chip", "arguments": '{"queries":["74HC04"]}'}}]),  # fresh readonly freezes streak at 2!
+            mk_sse(reasoning="", reasoning_tokens=1, tool_calls=[{"index": 0, "id": "b3", "function": {"name": "patch_netlist", "arguments": json.dumps({"connect": [{"net": "Y", "nodes": ["M3.Q"]}]})}}]),  # 3rd fail hits streak=3 -> wakes R5!
+            mk_sse(reasoning="已根据唤醒检查缺失器件。", reasoning_tokens=40, content="已核对，是否继续？"),
         ]
         run_ro, _ = TestRound12RuntimeControls._run_worker(self, sess=sess_ro, user_message="继续", replies=ro_replies, reasoning_effort="auto")
         self.assertEqual(run_ro["status"], "completed")
-        self.assertEqual(sess_ro["agent_health"]["empty_think_recovery_nudges"], 0)
-        self.assertEqual(sess_ro["agent_health"]["empty_think_deep_borrows"], 0)
+        tel_ro = sess_ro["round_telemetry"]
+        # Rounds 2 & 3 (fresh lookups) froze streak at 2 without firing early; Round 4 (3rd fail) hit streak=3 -> woke Round 5!
+        self.assertEqual([t["actionable_empty_think_streak"] for t in tel_ro[:5]], [1, 2, 2, 2, 3], tel_ro)
+        self.assertFalse(tel_ro[3]["empty_think_deep_borrow"])
+        self.assertFalse(tel_ro[4]["empty_think_deep_borrow"])
+        self.assertTrue(tel_ro[5]["empty_think_deep_borrow"])
+        self.assertEqual(tel_ro[5]["api_effort"], "high")
+        self.assertEqual(sess_ro["agent_health"]["empty_think_recovery_nudges"], 1)
+        self.assertEqual(sess_ro["agent_health"]["empty_think_deep_borrows"], 1)
+
+        sid_ro_dup = "ut_r28_ro_dup_" + uuid.uuid4().hex[:6]
+        sess_ro_dup = app._get_session(sid_ro_dup)
+        self.addCleanup(app._delete_session, sid_ro_dup)
+        ro_dup_replies = [
+            mk_sse(reasoning="", reasoning_tokens=1, tool_calls=[{"index": 0, "id": "db1", "function": {"name": "patch_netlist", "arguments": json.dumps({"connect": [{"net": "Y", "nodes": ["M1.Q"]}]})}}]),
+            mk_sse(reasoning="", reasoning_tokens=1, tool_calls=[{"index": 0, "id": "db2", "function": {"name": "patch_netlist", "arguments": json.dumps({"connect": [{"net": "Y", "nodes": ["M2.Q"]}]})}}]),
+            mk_sse(reasoning="", reasoning_tokens=1, tool_calls=[{"index": 0, "id": "dlk1", "function": {"name": "lookup_chip", "arguments": '{"queries":["74HC00"]}'}}]),
+            mk_sse(reasoning="", reasoning_tokens=1, tool_calls=[{"index": 0, "id": "dlk2", "function": {"name": "lookup_chip", "arguments": '{"queries":["74HC00"]}'}}]),  # DUPLICATE_READ hits streak=3 -> wakes R4!
+            mk_sse(content="已根据唤醒提醒完成核对，请问是否继续？", reasoning="分析错误原因后确认器件缺失。", reasoning_tokens=30),
+        ]
+        run_ro_dup, _ = TestRound12RuntimeControls._run_worker(self, sess=sess_ro_dup, user_message="继续", replies=ro_dup_replies, reasoning_effort="auto")
+        self.assertEqual(run_ro_dup["status"], "completed")
+        # R3 DUPLICATE_READ hits streak=3 (with tool_replay nudge already active, so empty_stalled nudge stays non-overlapping)
+        # and immediately triggers the R4 api_effort="high" wake-up!
+        self.assertEqual(sess_ro_dup["agent_health"]["empty_think_deep_borrows"], 1)
+        self.assertEqual(sess_ro_dup["round_telemetry"][4]["api_effort"], "high")
+        self.assertTrue(sess_ro_dup["round_telemetry"][4]["empty_think_deep_borrow"])
 
         # P2-03: Long alias chain resolves in O(N) (<0.2s for 800 aliases) and rejects >2048 aliases!
         chain_lines = ["input A; output Y; wire " + ", ".join(f"w{i}" for i in range(800)) + ";", "IC_74HC04 U1A (.A(A), .Y(w0));"]
@@ -14947,7 +15010,9 @@ class TestRound24StructuralVerilogHalfCycleAndCrossSim(unittest.TestCase):
         self.assertEqual(r_bad.get("code"), "REQUIREMENT_CONTRADICTED", r_bad)
         c_codes = {c["code"] for c in (r_bad.get("requirement_contradictions") or [])}
         self.assertIn("DEBOUNCE_LATCH_CONTRADICTION", c_codes)
-        self.assertIn("COUNTER_DIRECTION_CONTRADICTION", c_codes)
+        # R27 P0-06: Counter contradiction is scoped strictly to sub_2 (no cross-subtask leakage into sub_1!)
+        st_sub2 = app._evaluate_requirement_states(sess_db, nl_bad_exp5, sess_db["last_sim"], explicit_subtask_id="sub_2")
+        self.assertIn("COUNTER_DIRECTION_CONTRADICTION", {c["code"] for c in st_sub2["contradicted"]})
         self.assertEqual(sess_db["validated_rev"], -1)
         r_ren_blk, _, _ = app._execute_tool("render_schematic", {}, sess_db)
         self.assertFalse(r_ren_blk["ok"])
@@ -15513,6 +15578,25 @@ class TestRound24_5_AstraP0AndSchemeBTaskLayer(unittest.TestCase):
 
         r_ren, _, _ = app._execute_tool("render_schematic", {}, sess)
         self.assertTrue(r_ren["ok"], r_ren)
+        # R27 P0-01: SIM_ONLY MUST NOT pass formal archive_subboard!
+        r_arch_simonly, _, _ = app._execute_tool("archive_subboard", {"title": "子题1：RS消抖动开关"}, sess)
+        self.assertFalse(r_arch_simonly["ok"], r_arch_simonly)
+        self.assertEqual(r_arch_simonly.get("code"), "SPEC_PASS_REQUIRED", r_arch_simonly)
+        # Pass real RS debounce assertions -> SPEC_PASS -> render -> archive cleanly
+        r_spec, _, _ = app._execute_tool(
+            "simulate_netlist",
+            {
+                "mode": "seq",
+                "cycles": 6,
+                "reset_cycles": 0,
+                "vectors": [{"S_N": s, "R_N": r} for s, r in [(1, 0), (1, 1), (0, 1), (1, 1), (1, 0), (1, 1)]],
+                "assertions": [{"type": "output_sequence", "output": "Q", "expected": "001100", "contains": False}],
+            },
+            sess,
+        )
+        self.assertTrue(r_spec["ok"], r_spec)
+        r_ren2, _, _ = app._execute_tool("render_schematic", {}, sess)
+        self.assertTrue(r_ren2["ok"], r_ren2)
         r_arch, _, _ = app._execute_tool("archive_subboard", {"title": "子题1：RS消抖动开关"}, sess)
         self.assertTrue(r_arch["ok"], r_arch)
         self.assertEqual(len(r_arch.get("pending_subtasks") or []), 2)
@@ -15535,7 +15619,16 @@ class TestRound24_5_AstraP0AndSchemeBTaskLayer(unittest.TestCase):
 
         up_nl = self._make_async_counter(trigger_pin="Q_N")
         up_nl["title"] = "子题1：两位异步加法计数器"
-        r_s1, _, _ = app._execute_tool("simulate_netlist", {"netlist": up_nl, "cycles": 16, "reset_cycles": 1}, sess)
+        r_s1, _, _ = app._execute_tool(
+            "simulate_netlist",
+            {
+                "netlist": up_nl,
+                "cycles": 16,
+                "reset_cycles": 1,
+                "assertions": [{"type": "output_vector_sequence", "outputs": ["Q1", "Q0"], "expected": ["00", "01", "10", "11"], "cycle": True}],
+            },
+            sess,
+        )
         self.assertTrue(r_s1["ok"], r_s1)
         r_r1, _, _ = app._execute_tool("render_schematic", {}, sess)
         self.assertTrue(r_r1["ok"], r_r1)
@@ -15544,7 +15637,16 @@ class TestRound24_5_AstraP0AndSchemeBTaskLayer(unittest.TestCase):
 
         down_nl = self._make_async_counter(trigger_pin="Q")
         down_nl["title"] = "子题2：两位异步减法计数器"
-        r_s2, _, _ = app._execute_tool("simulate_netlist", {"netlist": down_nl, "cycles": 16, "reset_cycles": 1}, sess)
+        r_s2, _, _ = app._execute_tool(
+            "simulate_netlist",
+            {
+                "netlist": down_nl,
+                "cycles": 16,
+                "reset_cycles": 1,
+                "assertions": [{"type": "output_vector_sequence", "outputs": ["Q1", "Q0"], "expected": ["00", "11", "10", "01"], "cycle": True}],
+            },
+            sess,
+        )
         self.assertTrue(r_s2["ok"], r_s2)
         r_r2, _, _ = app._execute_tool("render_schematic", {}, sess)
         self.assertTrue(r_r2["ok"], r_r2)
@@ -15673,7 +15775,18 @@ class TestRound24_5_AstraP0AndSchemeBTaskLayer(unittest.TestCase):
         app._sync_task_checklist(sess, "1. 用与非门搭建 RS 消抖开关。2. 用同一与非门 RS 开关完成保持特性测试。")
         rs_nl = self._make_healthy_rs_latch()
         for sub_id, ttl in (("sub_1", "子题1：RS消抖"), ("sub_2", "子题2：RS保持")):
-            r_s, _, _ = app._execute_tool("simulate_netlist", {"netlist": rs_nl}, sess)
+            r_s, _, _ = app._execute_tool(
+                "simulate_netlist",
+                {
+                    "netlist": rs_nl,
+                    "mode": "seq",
+                    "cycles": 6,
+                    "reset_cycles": 0,
+                    "vectors": [{"S_N": s, "R_N": r} for s, r in [(1, 0), (1, 1), (0, 1), (1, 1), (1, 0), (1, 1)]],
+                    "assertions": [{"type": "output_sequence", "output": "Q", "expected": "001100", "contains": False}],
+                },
+                sess,
+            )
             self.assertTrue(r_s["ok"], r_s)
             r_r, _, _ = app._execute_tool("render_schematic", {}, sess)
             self.assertTrue(r_r["ok"], r_r)
@@ -16419,6 +16532,2194 @@ class TestDesktopRuntimeConfigAndSettings(unittest.TestCase):
             self.assertEqual(res_mac["mode"], "macos_dmg")
             self.assertTrue(res_mac["opened"])
             self.assertTrue(Path(res_mac["saved_path"]).is_file())
+
+
+class TestDiscreteBoards(unittest.TestCase):
+    """R28 De-Specialization: discrete whole-board shortcuts & next_simulation/prim_hints are removed."""
+
+    def setUp(self):
+        self.s = app._new_session_fields()
+
+    def test_removed_discrete_board_primitives_and_no_spoon_feeding(self):
+        # 1) Removed Exp5-shaped discrete whole-board kinds MUST be rejected without mutating draft_netlist
+        for opts in (
+            dict(kind="nand_latch"),
+            dict(kind="ripple_counter", width=2, direction="up"),
+            dict(kind="ring_register", direction="right", seed_bits="1110", with_leds=True),
+        ):
+            r = app._execute_tool("build_seq_module", opts, self.s)[0]
+            self.assertFalse(r.get("ok"), r)
+            self.assertFalse(self.s.get("draft_netlist"))
+
+        # 2) Schema exposes ONLY the 3 general CAD modules
+        bsm_tool = next(t for t in prompts.TOOLS if t["function"]["name"] == "build_seq_module")
+        kind_enum = bsm_tool["function"]["parameters"]["properties"]["kind"]["enum"]
+        self.assertEqual(set(kind_enum), {"counter_stage", "display_driver", "frequency_divider"})
+        self.assertNotIn("next_simulation", prompts.get_system_prompt())
+
+        # 3) frequency_divider still works as a general parameterized module, with NO spoon-fed next_simulation
+        r_div = app._execute_tool("build_seq_module", {"kind": "frequency_divider", "divisor": 2.5, "output": "DIV"}, self.s)[0]
+        self.assertTrue(r_div.get("applied"), r_div)
+        self.assertNotIn("next_simulation", r_div)
+
+        # 4) archive_subboard MUST NOT inject build_seq_module(...) prim_hints for the next subtask
+        s_multi = app._new_session_fields()
+        app._sync_task_checklist(
+            s_multi,
+            "1. 用与非门实现 RS 消抖开关。2. 设计两位异步二进制加法计数器，实现 4 分频。3. 设计四盏流水灯，始终 3 亮 1 暗，右移。",
+        )
+        rs_nl = {
+            "title": "RS 消抖",
+            "components": [{"id": "U1A", "chip": "74HC00", "unit": "A"}, {"id": "U1B", "chip": "74HC00", "unit": "B"}],
+            "inputs": [{"name": "S_N", "kind": "signal", "default": 1}, {"name": "R_N", "kind": "signal", "default": 0}],
+            "outputs": [{"name": "Q", "net": "Q"}, {"name": "Q_N", "net": "Q_N"}],
+            "nets": [
+                {"name": "S_N", "nodes": ["S_N", "U1A.A"]},
+                {"name": "R_N", "nodes": ["R_N", "U1B.B"]},
+                {"name": "Q", "nodes": ["U1A.Y", "U1B.A"]},
+                {"name": "Q_N", "nodes": ["U1B.Y", "U1A.B"]},
+            ],
+        }
+        r_sim = app._execute_tool(
+            "simulate_netlist",
+            {
+                "netlist": rs_nl,
+                "mode": "seq",
+                "cycles": 6,
+                "reset_cycles": 0,
+                "vectors": [{"S_N": s, "R_N": r} for s, r in [(1, 0), (1, 1), (0, 1), (1, 1), (1, 0), (1, 1)]],
+                "assertions": [{"type": "output_sequence", "output": "Q", "expected": "001100", "contains": False}],
+            },
+            s_multi,
+        )[0]
+        self.assertTrue(r_sim["ok"], r_sim)
+        self.assertTrue(app._execute_tool("render_schematic", {}, s_multi)[0]["ok"])
+        r_arch = app._execute_tool("archive_subboard", {"title": "子题1", "subtask_id": "sub_1"}, s_multi)[0]
+        self.assertTrue(r_arch["ok"], r_arch)
+        self.assertNotIn("build_seq_module(", str(r_arch.get("message") or ""))
+
+    def test_r28_verilog_cross_sim_no_spurious_poweron_x_to_1_edge(self):
+        import verilog_cross_sim as vcs
+        # Reset-free 2-bit async up-counter (U1A.Q_N -> U1B.CLK): t=14ns X->1 on Q_N MUST NOT trigger a fake posedge!
+        nl = {
+            "title": "无复位两位异步加法计数器",
+            "components": [
+                {"id": "U1A", "chip": "74HC74", "unit": "A"},
+                {"id": "U1B", "chip": "74HC74", "unit": "B"},
+            ],
+            "inputs": [{"name": "CLK", "kind": "clock", "default": 0}],
+            "outputs": [{"name": "Q0", "net": "Q0"}, {"name": "Q1", "net": "Q1"}],
+            "nets": [
+                {"name": "CLK", "nodes": ["CLK", "U1A.CLK"]},
+                {"name": "Q0", "nodes": ["U1A.Q"]},
+                {"name": "Q0_N", "nodes": ["U1A.Q_N", "U1A.D", "U1B.CLK"]},
+                {"name": "Q1", "nodes": ["U1B.Q"]},
+                {"name": "Q1_N", "nodes": ["U1B.Q_N", "U1B.D"]},
+                {"name": "VCC", "nodes": ["VCC", "U1A.PRE_N", "U1A.CLR_N", "U1B.PRE_N", "U1B.CLR_N"]},
+            ],
+        }
+        sim = simulator.simulate_netlist(nl, mode="seq", cycles=16, reset_cycles=0)
+        self.assertTrue(sim["ok"], sim)
+        cv = vcs.run_external_verilog_cross_verify(
+            nl,
+            cycles=16,
+            reset_cycles=0,
+            builtin_half_cycle_sequences=sim.get("half_cycle_sequences"),
+        )
+        if cv.get("status") != "unverified":
+            self.assertEqual(cv.get("status"), "verified_match", cv)
+            self.assertTrue(cv.get("matches_builtin"), cv)
+            self.assertEqual(cv.get("glitch_count"), 0, cv)
+
+
+class TestPhysicalDivider(unittest.TestCase):
+    @staticmethod
+    def call(session, tool, **args):
+        return app._execute_tool(tool, args, session)[0]
+
+    def build(self, session, divisor, **kwargs):
+        return self.call(session, "build_seq_module", kind="frequency_divider", divisor=divisor,
+                         auto_sim=False, **kwargs)
+
+    def test_phase_intervals_cover_all_representable_pulses(self):
+        import seq_synth
+        for period in range(3, 33):
+            if period % 2 and period > 16:
+                continue
+            for high in range(1, period):
+                with self.subTest(period=period, high=high):
+                    mod, rise, fall, inv = seq_synth._divider_phases(period, high)
+                    self.assertEqual(mod, period if period % 2 else period // 2)
+                    self.assertTrue(set(rise + fall) <= set(range(mod)))
+                    waveform = []
+                    f = False
+                    for i in range(2 * period):
+                        r = i % mod in rise
+                        waveform.append(int((r or f) != inv))
+                        f = (i + 1) % mod in fall
+                        waveform.append(int((r or f) != inv))
+                    self.assertEqual(waveform, waveform[:period] * 4)
+                    self.assertEqual(sum(waveform), 4 * high)
+                    edges = [i for i, level in enumerate(waveform) if level and not waveform[i - 1]]
+                    self.assertEqual(len(edges), 4)
+                    self.assertEqual([y - x for x, y in zip(edges, edges[1:])], [period] * 3)
+
+    def test_module_wiring_and_waveform_before_formal_acceptance(self):
+        for divisor, duty, high in ((1.5, None, 1), (2, 0.25, 1), (2.5, 0.4, 2), (2.5, 0.6, 3),
+                                    (3, 0.5, 3), (7.5, None, 7), (16, None, 16)):
+            with self.subTest(divisor=divisor, duty=duty):
+                session = app._new_session_fields()
+                options = {} if duty is None else {"duty_cycle": duty}
+                r = self.build(session, divisor, output="DIV", clk_net="PHI", reset_n_net="CLEAR_N", **options)
+                self.assertTrue(r.get("applied"), str(r)[:320])
+                self.assertNotEqual(session["spec_validated_rev"], session["netlist_rev"])
+                netlist = session["draft_netlist"]
+                self.assertTrue(simulator.check_erc(netlist)["ok"])
+                self.assertEqual(sum(c["chip"] == "74HC161" for c in netlist["components"]), 1)
+                self.assertEqual({p["name"] for p in netlist["inputs"]}, {"PHI", "CLEAR_N"})
+                wave = simulator.simulate_netlist(netlist, mode="seq", cycles=96, reset_cycles=2)
+                bits = wave["half_cycle_sequences"]["DIV"]
+                length = int(divisor * 2)
+                self.assertEqual(set(bits), {"0", "1"})
+                self.assertEqual(bits[:length].count("1"), high)
+                for edge in ("01", "10"):
+                    at = [i for i in range(1, len(bits)) if bits[i - 1:i + 1] == edge]
+                    self.assertEqual({y - x for x, y in zip(at, at[1:])}, {length})
+                self.assertNotIn("next_simulation", r)
+                fd_assert = {"type": "freq_div", "output": "DIV", "divisor": divisor}
+                if duty is not None:
+                    fd_assert["duty_cycle"] = duty
+                verify = self.call(session, "simulate_netlist", cycles=max(16, 4 * r["modulus"]), reset_cycles=1, assertions=[fd_assert])
+                self.assertTrue(verify["ok"], str(verify)[:320])
+                self.assertEqual(session["spec_validated_rev"], session["netlist_rev"])
+                cv = verify.get("cross_verify") or {}
+                if cv.get("status") != "unverified":
+                    self.assertEqual(cv.get("status"), "verified_match", str(cv)[:320])
+                    self.assertEqual(cv["glitch_count"], 0)
+
+    def test_invalid_and_dry_run_never_mutate_draft(self):
+        s = app._new_session_fields()
+        for div, opts in [(True, {}), (2.5000001, {}), (8.5, {}), (17, {}), (2.5, {"duty_cycle": 0.5}),
+                          (4, {"output": "VCC"}), (3, {"output": "CLK"}), (2, {"chip": "74HC191"}),
+                          (4, {"direction": "down"}), (3.5, {"reset_n_net": "CLK"})]:
+            with self.subTest(div=div, opts=opts):
+                self.assertFalse(self.build(s, div, **opts).get("ok"))
+                self.assertFalse(s.get("draft_netlist"))
+        trial = self.build(s, 3.5, apply=False)
+        self.assertTrue(trial.get("ok"), str(trial)[:320])
+        self.assertFalse(s.get("draft_netlist"))
+        self.assertTrue(self.build(s, 3.5).get("applied"))
+        before = copy.deepcopy(s["draft_netlist"])
+        self.assertFalse(self.build(s, 4, output="OUT")["ok"])
+        self.assertFalse(self.build(s, 4, output="NEW", base_rev=0)["ok"])
+        self.assertEqual(before, s["draft_netlist"])
+
+    def test_plan_to_module_inventory_and_rendering(self):
+        s = app._new_session_fields()
+        app._sync_task_checklist(s, "使用 74HC161 和辅助器件实现 3.5 分频")
+        def plan():
+            return self.call(s, "verify_logic", mode="timing_plan", divisor=3.5)["netlist_linkage"]
+        suggestion = plan()["suggested_tool"]
+        with patch.object(app, "_effective_session_inventory", return_value={"74HC74": 0}):
+            self.assertNotIn("suggested_tool", plan())
+            self.assertFalse(self.build(s, 3.5)["ok"])
+            self.assertFalse(s.get("draft_netlist"))
+        self.assertEqual(suggestion["name"], "build_seq_module")
+        r = self.call(s, suggestion["name"], **suggestion["arguments"])
+        self.assertTrue(r.get("applied"), str(r)[:320])
+        self.assertNotIn("suggested_tool", plan())
+        self.assertNotIn("next_simulation", r)
+        self.assertTrue(
+            self.call(
+                s,
+                "simulate_netlist",
+                cycles=max(16, 4 * r["modulus"]),
+                reset_cycles=1,
+                assertions=[{"type": "freq_div", "output": r["output"], "divisor": 3.5}],
+            )["ok"]
+        )
+        self.assertTrue(self.call(s, "render_schematic")["ok"])
+        self.assertTrue(s["artifacts"].get("svg"))
+
+
+class TestRound27AcceptanceSemantics(unittest.TestCase):
+    """R27 T01–T12: Scope isolation, physical bit-weight counter certification, explicit vector contracts,
+    controlled bit-order correction, hardware functional-role constraints, and unified delivery gate."""
+
+    def _call(self, sess, name, **kwargs):
+        res, _, _ = app._execute_tool(name, kwargs, sess)
+        return res
+
+    def _new_sess(self, prompt_text: str):
+        sid = "ut_r27_" + uuid.uuid4().hex[:8]
+        sess = app._get_session(sid)
+        self.addCleanup(app._delete_session, sid)
+        app._sync_task_checklist(sess, prompt_text)
+        return sess
+
+    def _make_async_2bit_counter(self, *, trigger_pin: str, with_reset: bool = True, title: str = "异步2位计数器") -> dict:
+        nets = [
+            {"name": "CLK", "nodes": ["CLK", "FFA.CLK"]},
+            {"name": "Q0", "nodes": ["FFA.Q"] + (["FFB.CLK"] if trigger_pin == "Q" else [])},
+            {"name": "Q0_N", "nodes": ["FFA.Q_N", "FFA.D"] + (["FFB.CLK"] if trigger_pin == "Q_N" else [])},
+            {"name": "Q1", "nodes": ["FFB.Q"]},
+            {"name": "Q1_N", "nodes": ["FFB.Q_N", "FFB.D"]},
+        ]
+        inputs = [{"name": "CLK", "kind": "clock", "default": 0}]
+        if with_reset:
+            inputs.append({"name": "RST_N", "kind": "reset_n", "default": 1})
+            nets.append({"name": "RST_N", "nodes": ["RST_N", "FFA.CLR_N", "FFB.CLR_N"]})
+            nets.append({"name": "VCC", "nodes": ["VCC", "FFA.PRE_N", "FFB.PRE_N"]})
+        else:
+            nets.append({"name": "VCC", "nodes": ["VCC", "FFA.PRE_N", "FFB.PRE_N", "FFA.CLR_N", "FFB.CLR_N"]})
+        return {
+            "title": title,
+            "components": [
+                {"id": "FFA", "chip": "74HC74", "unit": "A"},
+                {"id": "FFB", "chip": "74HC74", "unit": "B"},
+            ],
+            "inputs": inputs,
+            "outputs": [{"name": "Q0", "net": "Q0"}, {"name": "Q1", "net": "Q1"}],
+            "nets": nets,
+        }
+
+    def _exp5_prompt(self) -> str:
+        return next(t for t in prompts.LAB_TEMPLATES if t["id"] == "exp5")["summary"]
+
+    def _make_nand_rs(self, chip: str = "74HC00") -> dict:
+        nets = [
+            {"name": "S_N", "nodes": ["S_N", "U1A.A"]},
+            {"name": "R_N", "nodes": ["R_N", "U1B.B"]},
+            {"name": "Q", "nodes": ["U1A.Y", "U1B.A"]},
+            {"name": "Q_N", "nodes": ["U1B.Y", "U1A.B"]},
+        ]
+        comps = [
+            {"id": "U1A", "chip": chip, "unit": "A"},
+            {"id": "U1B", "chip": chip, "unit": "B"},
+        ]
+        if chip in ("74HC01", "74HC03"):
+            comps.extend([
+                {"id": "RP1", "chip": "PULLUP", "unit": "A"},
+                {"id": "RP2", "chip": "PULLUP", "unit": "A"},
+            ])
+            nets[2]["nodes"].append("RP1.OUT")
+            nets[3]["nodes"].append("RP2.OUT")
+        return {
+            "title": f"{chip} RS 消抖动开关",
+            "components": comps,
+            "inputs": [
+                {"name": "S_N", "kind": "signal", "default": 1},
+                {"name": "R_N", "kind": "signal", "default": 0},
+            ],
+            "outputs": [{"name": "Q", "net": "Q"}, {"name": "Q_N", "net": "Q_N"}],
+            "nets": nets,
+        }
+
+    def _make_async_nbit_counter(self, width: int, *, trigger_pin: str = "Q_N", title: str = "异步多位计数器") -> dict:
+        units = ["A", "B"]
+        comps = []
+        nets = [{"name": "CLK", "nodes": ["CLK", "U1A.CLK"]}]
+        rst_nodes = ["RST_N"]
+        vcc_nodes = ["VCC"]
+        outputs = []
+        ff_ids = []
+        for i in range(width):
+            fid = f"U{(i // 2) + 1}{units[i % 2]}"
+            ff_ids.append(fid)
+            comps.append({"id": fid, "chip": "74HC74", "unit": units[i % 2]})
+            rst_nodes.append(f"{fid}.CLR_N")
+            vcc_nodes.append(f"{fid}.PRE_N")
+            outputs.append({"name": f"Q{i}", "net": f"Q{i}"})
+        for i, fid in enumerate(ff_ids):
+            q_nodes = [f"{fid}.Q"]
+            qn_nodes = [f"{fid}.Q_N", f"{fid}.D"]
+            if i + 1 < width:
+                (q_nodes if trigger_pin == "Q" else qn_nodes).append(f"{ff_ids[i + 1]}.CLK")
+            nets.append({"name": f"Q{i}", "nodes": q_nodes})
+            nets.append({"name": f"Q{i}_N", "nodes": qn_nodes})
+        nets.append({"name": "RST_N", "nodes": rst_nodes})
+        nets.append({"name": "VCC", "nodes": vcc_nodes})
+        return {
+            "title": title,
+            "components": comps,
+            "inputs": [{"name": "CLK", "kind": "clock", "default": 0}, {"name": "RST_N", "kind": "reset_n", "default": 1}],
+            "outputs": outputs,
+            "nets": nets,
+        }
+
+    def _make_4led_ring_right(self, seed: str = "1110", title: str = "四盏3亮1暗右移流水灯") -> dict:
+        ff_defs = [("U1A", "A"), ("U1B", "B"), ("U2A", "A"), ("U2B", "B")]
+        comps = [{"id": fid, "chip": "74HC74", "unit": u} for fid, u in ff_defs]
+        clk_nodes = ["CLK"]
+        rst_nodes = ["RST_N"]
+        vcc_nodes = ["VCC"]
+        gnd_nodes = ["GND"]
+        nets = []
+        outputs = []
+        for i, (fid, _) in enumerate(ff_defs):
+            clk_nodes.append(f"{fid}.CLK")
+            if seed[i] == "1":
+                rst_nodes.append(f"{fid}.PRE_N")
+                vcc_nodes.append(f"{fid}.CLR_N")
+            else:
+                rst_nodes.append(f"{fid}.CLR_N")
+                vcc_nodes.append(f"{fid}.PRE_N")
+            next_fid = ff_defs[(i + 1) % 4][0]
+            res_id = f"R{i + 1}"
+            led_id = f"LED{i + 1}"
+            comps.append({"id": res_id, "chip": "RES", "unit": "A", "value": "470Ω"})
+            comps.append({"id": led_id, "chip": "LED", "unit": "A"})
+            nets.append({"name": f"L{i}", "nodes": [f"{fid}.Q", f"{next_fid}.D", f"{res_id}.P1"]})
+            nets.append({"name": f"L{i}_A", "nodes": [f"{res_id}.P2", f"{led_id}.A"]})
+            gnd_nodes.append(f"{led_id}.K")
+            outputs.append({"name": f"L{i}", "net": f"L{i}"})
+        nets.extend([
+            {"name": "CLK", "nodes": clk_nodes},
+            {"name": "RST_N", "nodes": rst_nodes},
+            {"name": "VCC", "nodes": vcc_nodes},
+            {"name": "GND", "nodes": gnd_nodes},
+        ])
+        return {
+            "title": title,
+            "components": comps,
+            "inputs": [{"name": "CLK", "kind": "clock", "default": 0}, {"name": "RST_N", "kind": "reset_n", "default": 1}],
+            "outputs": outputs,
+            "nets": nets,
+        }
+
+    def test_t01_replay_exp5_r34_to_r39_clears_model_bit_order_obligations(self):
+        sess = self._new_sess(self._exp5_prompt())
+        # Archive valid sub_1 first (hand-wired NAND RS latch, no discrete primitive shortcut)
+        rs_nl = self._make_nand_rs("74HC00")
+        self.assertTrue(
+            self._call(
+                sess,
+                "simulate_netlist",
+                netlist=rs_nl,
+                mode="seq",
+                cycles=6,
+                reset_cycles=0,
+                vectors=[{"S_N": s, "R_N": r} for s, r in [(1, 0), (1, 1), (0, 1), (1, 1), (1, 0), (1, 1)]],
+                assertions=[{"type": "output_sequence", "output": "Q", "expected": "001100", "contains": False}],
+            )["ok"]
+        )
+        self.assertTrue(self._call(sess, "render_schematic")["ok"])
+        self.assertTrue(self._call(sess, "archive_subboard", title="子题1：RS消抖", subtask_id="sub_1")["ok"])
+        self.assertEqual(sess["active_subtask_id"], "sub_2")
+
+        # Subtask 2: hand-wired 2-bit async up-counter (FFA=Q0, FFB=Q1)
+        up_nl = self._make_async_2bit_counter(trigger_pin="Q_N", title="子题2：两位异步加法计数器")
+        r34 = self._call(
+            sess,
+            "simulate_netlist",
+            netlist=up_nl,
+            cycles=9,
+            reset_cycles=1,
+            assertions=[
+                {"type": "freq_div", "output": "Q0", "divisor": 2},
+                {"type": "freq_div", "output": "Q1", "divisor": 4},
+                {"type": "state_sequence", "expected": ["00", "01", "10", "11"]},
+            ],
+        )
+        self.assertFalse(r34["ok"])
+        self.assertEqual(sess["session_failed_obligations"][0]["source"], "model")
+        self.assertEqual(sess["session_failed_obligations"][0]["subtask_id"], "sub_2")
+
+        r36 = self._call(
+            sess,
+            "simulate_netlist",
+            cycles=9,
+            reset_cycles=1,
+            assertions=[
+                {"type": "output_vector_sequence", "outputs": ["Q0", "Q1"], "expected": ["00", "01", "10", "11"], "cycle": True},
+            ],
+        )
+        self.assertFalse(r36["ok"])
+        self.assertEqual(len(sess["session_failed_obligations"]), 2)
+        self.assertTrue(all(o["source"] == "model" for o in sess["session_failed_obligations"]))
+
+        # R37: fix output_vector_sequence only -> 1 obligation (state_sequence) left
+        r37 = self._call(
+            sess,
+            "simulate_netlist",
+            cycles=9,
+            reset_cycles=1,
+            assertions=[
+                {"type": "output_vector_sequence", "outputs": ["Q0", "Q1"], "expected": ["00", "10", "01", "11"], "cycle": True},
+            ],
+        )
+        self.assertFalse(r37["ok"])
+        self.assertEqual(len(sess["session_failed_obligations"]), 1)
+        self.assertEqual(sess["session_failed_obligations"][0]["type"], "state_sequence")
+
+        # R38: fix both -> SPEC_PASS, 2 controlled corrections recorded, counter_dir:up + freq_div:4 + req_dev:74HC74 verified!
+        r38 = self._call(
+            sess,
+            "simulate_netlist",
+            cycles=9,
+            reset_cycles=1,
+            assertions=[
+                {"type": "freq_div", "output": "Q0", "divisor": 2},
+                {"type": "freq_div", "output": "Q1", "divisor": 4},
+                {"type": "state_sequence", "expected": ["00", "10", "01", "11"]},
+                {"type": "output_vector_sequence", "outputs": ["Q0", "Q1"], "expected": ["00", "10", "01", "11"], "cycle": True},
+            ],
+        )
+        self.assertTrue(r38["ok"], r38)
+        self.assertEqual(sess["session_failed_obligations"], [])
+        self.assertEqual(len(sess.get("model_assertion_corrections") or []), 2)
+
+        # R39: render & archive sub_2 MUST succeed with ALL requirements verified!
+        r39 = self._call(sess, "render_schematic")
+        self.assertTrue(r39["ok"], r39)
+        self.assertTrue(r39.get("requirements_verified"), r39)
+        r_arch2 = self._call(sess, "archive_subboard", title="子题2：异步加法4分频", subtask_id="sub_2")
+        self.assertTrue(r_arch2["ok"], r_arch2)
+        sub2 = next(s for s in app._get_session_subtasks(sess) if s["id"] == "sub_2")
+        self.assertIn("counter_dir:up", sub2.get("verified_requirement_ids") or [])
+        self.assertIn("freq_div:4", sub2.get("verified_requirement_ids") or [])
+
+    def test_t02_equivalent_lsb_and_msb_first_vectors_certify_up_counter(self):
+        up_nl = self._make_async_2bit_counter(trigger_pin="Q_N")
+        for outs, exp in (
+            (["Q0", "Q1"], ["00", "10", "01", "11"]),
+            (["Q1", "Q0"], ["00", "01", "10", "11"]),
+        ):
+            with self.subTest(outs=outs):
+                sess = self._new_sess("用 74HC74 双 D 触发器构成两位异步二进制加法计数器，实现 4 分频")
+                r = self._call(
+                    sess,
+                    "simulate_netlist",
+                    netlist=up_nl,
+                    cycles=12,
+                    reset_cycles=1,
+                    assertions=[
+                        {"type": "freq_div", "output": "Q1", "divisor": 4},
+                        {"type": "output_vector_sequence", "outputs": outs, "expected": exp, "cycle": True},
+                    ],
+                )
+                self.assertTrue(r["ok"], r)
+                st = app._evaluate_requirement_states(sess, up_nl, sess["last_sim"])
+                self.assertIn("加法计数方向", st["verified"], st)
+                self.assertIn("4 分频", st["verified"], st)
+
+        # freq_div alone MUST leave counter_dir:up UNVERIFIED
+        sess_fd = self._new_sess("用 74HC74 双 D 触发器构成两位异步二进制加法计数器，实现 4 分频")
+        self._call(
+            sess_fd,
+            "simulate_netlist",
+            netlist=up_nl,
+            cycles=12,
+            reset_cycles=1,
+            assertions=[{"type": "freq_div", "output": "Q1", "divisor": 4}],
+        )
+        st_fd = app._evaluate_requirement_states(sess_fd, up_nl, sess_fd["last_sim"])
+        self.assertIn("加法计数方向", st_fd["unverified"], st_fd)
+
+    def test_t03_down_counter_cannot_masquerade_as_up_via_swapped_ports(self):
+        down_nl = self._make_async_2bit_counter(trigger_pin="Q")
+        for outs, exp in (
+            (["Q0", "Q1"], ["00", "10", "01", "11"]),
+            (["Q1", "Q0"], ["00", "01", "10", "11"]),
+        ):
+            with self.subTest(outs=outs):
+                sess = self._new_sess("用 74HC74 构成两位异步二进制加法计数器，实现 4 分频")
+                r = self._call(
+                    sess,
+                    "simulate_netlist",
+                    netlist=down_nl,
+                    cycles=12,
+                    reset_cycles=1,
+                    assertions=[{"type": "output_vector_sequence", "outputs": outs, "expected": exp, "cycle": True}],
+                )
+                self.assertFalse(r["ok"], r)
+                st = app._evaluate_requirement_states(sess, down_nl, sess["last_sim"])
+                self.assertTrue(any(c.get("id") == "counter_dir:up" for c in st["contradicted"]), st)
+
+    def test_t04_explicit_user_vector_contract_is_immutable_requirement(self):
+        sess = self._new_sess("按 Q0、Q1 从左到右，输出序列必须为 00→01→10→11 循环")
+        ext = (sess.get("task_requirements") or {}).get("extracted_requirements") or []
+        vec_reqs = [r for r in ext if r.get("kind") == "output_vector_sequence"]
+        self.assertTrue(vec_reqs, ext)
+        self.assertEqual(vec_reqs[0]["params"]["outputs"], ["Q0", "Q1"])
+        self.assertEqual(vec_reqs[0]["params"]["expected"], ["00", "01", "10", "11"])
+
+        up_nl = self._make_async_2bit_counter(trigger_pin="Q_N")
+        a_user = {"type": "output_vector_sequence", "outputs": ["Q0", "Q1"], "expected": ["00", "01", "10", "11"], "cycle": True}
+        self.assertEqual(app._classify_assertion_source(a_user, sess, up_nl), "requirement")
+
+        r1 = self._call(sess, "simulate_netlist", netlist=up_nl, cycles=12, reset_cycles=1, assertions=[a_user])
+        self.assertFalse(r1["ok"])
+        self.assertEqual(sess["session_failed_obligations"][0]["source"], "requirement")
+
+        # Rewriting to 00->10->01->11 MUST NOT clear the user's explicit vector requirement!
+        r2 = self._call(
+            sess,
+            "simulate_netlist",
+            cycles=12,
+            reset_cycles=1,
+            assertions=[{"type": "output_vector_sequence", "outputs": ["Q0", "Q1"], "expected": ["00", "10", "01", "11"], "cycle": True}],
+        )
+        self.assertFalse(r2["ok"], r2)
+        self.assertTrue(bool(sess["session_failed_obligations"]))
+        self.assertEqual(sess.get("model_assertion_corrections") or [], [])
+
+    def test_t05_default_cycle_true_normalizes_without_duplicate_obligation(self):
+        a_omit = {"type": "output_vector_sequence", "outputs": ["Q0", "Q1"], "expected": ["00", "01", "10", "11"]}
+        a_expl = {"type": "output_vector_sequence", "outputs": ["Q0", "Q1"], "expected": ["00", "01", "10", "11"], "cycle": True}
+        self.assertEqual(app._canonical_assertion_sig(a_omit), app._canonical_assertion_sig(a_expl))
+
+        s_omit = {"type": "state_sequence", "expected": ["00", "01", "10", "11"]}
+        s_expl = {"type": "state_sequence", "expected": ["00", "01", "10", "11"], "cycle": True}
+        self.assertEqual(app._canonical_assertion_sig(s_omit), app._canonical_assertion_sig(s_expl))
+
+        sess = self._new_sess("用 74HC74 实现两位异步加法计数器，4 分频")
+        up_nl = self._make_async_2bit_counter(trigger_pin="Q_N")
+        self._call(sess, "simulate_netlist", netlist=up_nl, cycles=9, reset_cycles=1, assertions=[a_expl])
+        self._call(sess, "simulate_netlist", cycles=9, reset_cycles=1, assertions=[a_omit])
+        self.assertEqual(len(sess["session_failed_obligations"]), 1)
+
+    def test_t06_weakened_or_non_permutation_corrections_rejected(self):
+        sess = self._new_sess("1. RS 消抖。2. 用 74HC74 实现两位异步加法计数器，4 分频。")
+        sess["active_subtask_id"] = "sub_2"
+        up_nl = self._make_async_2bit_counter(trigger_pin="Q_N")
+        orig = {"type": "output_vector_sequence", "outputs": ["Q0", "Q1"], "expected": ["00", "01", "10", "11"], "cycle": True, "sampling": "contiguous", "contains": False}
+        ob = {"type": "output_vector_sequence", "source": "model", "subtask_id": "sub_2", "assertion": orig}
+        bad_cands = [
+            {"type": "output_vector_sequence", "outputs": ["Q0", "Q1"], "expected": ["00", "10", "01", "11"], "cycle": False, "sampling": "contiguous", "contains": False},
+            {"type": "output_vector_sequence", "outputs": ["Q0", "Q1"], "expected": ["00", "10", "01", "11"], "cycle": True, "sampling": "filtered", "contains": False},
+            {"type": "output_vector_sequence", "outputs": ["Q0", "Q1"], "expected": ["00", "10", "01", "11"], "cycle": True, "sampling": "contiguous", "contains": True},
+            {"type": "output_vector_sequence", "outputs": ["Q0", "Q1"], "expected": ["00", "XX", "01", "11"], "cycle": True, "sampling": "contiguous", "contains": False},
+            {"type": "output_vector_sequence", "outputs": ["Q0", "Q1"], "expected": ["00", "00", "11", "11"], "cycle": True, "sampling": "contiguous", "contains": False},
+        ]
+        self.assertFalse(app._is_valid_bit_order_permutation(["00", "01", "10", "11"], ["00", "11", "10", "01"], orig_cyclic=True, cand_cyclic=True))
+        # P2-4 positive control: valid equal-length column permutation MUST pass!
+        good_cand = {"type": "output_vector_sequence", "outputs": ["Q0", "Q1"], "expected": ["00", "10", "01", "11"], "cycle": True, "sampling": "contiguous", "contains": False}
+        self.assertIsNotNone(
+            app._find_valid_model_correction(ob, [good_cand], sess=sess, elec_fp="fp_t06", spec_check=None, draft=up_nl),
+        )
+        for bad in bad_cands:
+            with self.subTest(bad=bad):
+                self.assertIsNone(
+                    app._find_valid_model_correction(ob, [bad], sess=sess, elec_fp="fp_t06", spec_check=None, draft=up_nl),
+                )
+
+    def test_t07_74hc74_posing_as_nand_rs_latch_blocked_at_archive_and_final(self):
+        sess = self._new_sess(self._exp5_prompt())
+        fake_ff = {
+            "title": "子题1：74HC74 消抖动开关",
+            "components": [{"id": "FF", "chip": "74HC74", "unit": "A"}],
+            "inputs": [{"name": "CLK", "kind": "clock", "default": 0}, {"name": "SW", "kind": "signal", "default": 0}],
+            "outputs": [{"name": "Q", "net": "Q"}],
+            "nets": [
+                {"name": "CLK", "nodes": ["CLK", "FF.CLK"]},
+                {"name": "SW", "nodes": ["SW", "FF.D"]},
+                {"name": "VCC", "nodes": ["VCC", "FF.PRE_N", "FF.CLR_N"]},
+                {"name": "Q", "nodes": ["FF.Q"]},
+            ],
+        }
+        r_sim = self._call(sess, "simulate_netlist", netlist=fake_ff, cycles=4, reset_cycles=0, assertions=[{"type": "output_sequence", "output": "Q", "expected": "0"}])
+        self.assertTrue(r_sim["ok"], r_sim)
+        r_ren = self._call(sess, "render_schematic")
+        self.assertTrue(r_ren["ok"], r_ren)
+        self.assertFalse(r_ren.get("requirements_verified"))
+        r_arch = self._call(sess, "archive_subboard", title="子题1：74HC74 消抖", subtask_id="sub_1")
+        self.assertFalse(r_arch["ok"])
+        self.assertEqual(r_arch.get("code"), "REQUIREMENT_UNVERIFIED")
+        self.assertIn("BOARD_NOT_EMPTY", r_arch.get("hint") or "")
+        # Final gate must also refuse completion
+        fg = app._evaluate_delivery_gate(sess, mode="final")
+        self.assertFalse(fg["delivery_complete"])
+
+    def test_t08_idle_required_device_fails_participation_check(self):
+        sess = self._new_sess("使用 74HC161 设计 4 分频电路")
+        # 74HC161 is present but completely disconnected from output OUT (driven by 74HC74 instead)
+        nl_idle = {
+            "title": "闲置 161 冒充",
+            "components": [
+                {"id": "FF", "chip": "74HC74", "unit": "A"},
+                {"id": "U1", "chip": "74HC161", "unit": "A"},
+            ],
+            "inputs": [{"name": "CLK", "kind": "clock", "default": 0}, {"name": "RST_N", "kind": "reset_n", "default": 1}],
+            "outputs": [{"name": "OUT", "net": "OUT"}],
+            "nets": [
+                {"name": "CLK", "nodes": ["CLK", "FF.CLK", "U1.CLK"]},
+                {"name": "RST_N", "nodes": ["RST_N", "FF.CLR_N", "U1.CLR_N"]},
+                {"name": "VCC", "nodes": ["VCC", "FF.PRE_N", "U1.PRE_N" if False else "U1.LD_N", "U1.ENP", "U1.ENT"]},
+                {"name": "GND", "nodes": ["GND", "U1.D0", "U1.D1", "U1.D2", "U1.D3"]},
+                {"name": "OUT", "nodes": ["FF.Q"]},
+                {"name": "FF_QN", "nodes": ["FF.Q_N", "FF.D"]},
+            ],
+        }
+        self._call(sess, "simulate_netlist", netlist=nl_idle, cycles=8, reset_cycles=1)
+        st = app._evaluate_requirement_states(sess, nl_idle, sess["last_sim"])
+        self.assertTrue(any(it["id"].startswith("req_dev:74HC161") and it["state"] == "UNVERIFIED" for it in st["items"]), st)
+        fg = app._evaluate_delivery_gate(sess, mode="archive")
+        self.assertEqual(fg["block_code"], "REQUIREMENT_UNVERIFIED")
+
+    def test_t09_valid_74hc00_and_74hc03_nand_rs_latch_pass(self):
+        for chip in ("74HC00", "74HC03"):
+            with self.subTest(chip=chip):
+                sess = self._new_sess("1. 与非门构成基本 RS 触发器，构成消抖动开关。2. 用 74HC74 构成两位异步二进制加法计数器。")
+                nl = self._make_nand_rs(chip)
+                r_s = self._call(
+                    sess,
+                    "simulate_netlist",
+                    netlist=nl,
+                    mode="seq",
+                    cycles=6,
+                    reset_cycles=0,
+                    vectors=[{"S_N": s, "R_N": r} for s, r in [(1, 0), (1, 1), (0, 1), (1, 1), (1, 0), (1, 1)]],
+                    assertions=[{"type": "output_sequence", "output": "Q", "expected": "001100", "contains": False}],
+                )
+                self.assertTrue(r_s["ok"], r_s)
+                self.assertTrue(self._call(sess, "render_schematic")["ok"])
+                r_a = self._call(sess, "archive_subboard", title=f"{chip} RS", subtask_id="sub_1")
+                self.assertTrue(r_a["ok"], r_a)
+
+    def test_t10_full_three_board_exp5_handwired_chain_passes_final_gate(self):
+        sess = self._new_sess(self._exp5_prompt())
+        boards = [
+            (
+                self._make_nand_rs("74HC00"),
+                {
+                    "mode": "seq",
+                    "cycles": 6,
+                    "reset_cycles": 0,
+                    "vectors": [{"S_N": s, "R_N": r} for s, r in [(1, 0), (1, 1), (0, 1), (1, 1), (1, 0), (1, 1)]],
+                    "assertions": [{"type": "output_sequence", "output": "Q", "expected": "001100", "contains": False}],
+                },
+                "子题1：RS消抖",
+                "sub_1",
+            ),
+            (
+                self._make_async_2bit_counter(trigger_pin="Q_N", title="子题2：异步加法4分频"),
+                {
+                    "cycles": 16,
+                    "reset_cycles": 1,
+                    "assertions": [
+                        {"type": "output_vector_sequence", "outputs": ["Q1", "Q0"], "expected": ["00", "01", "10", "11"], "cycle": True},
+                        {"type": "freq_div", "output": "Q1", "divisor": 4},
+                    ],
+                },
+                "子题2：异步加法4分频",
+                "sub_2",
+            ),
+            (
+                self._make_4led_ring_right("1110", title="子题3：3亮1暗右移流水灯"),
+                {
+                    "cycles": 16,
+                    "reset_cycles": 1,
+                    "assertions": [
+                        {"type": "output_vector_sequence", "outputs": ["L0", "L1", "L2", "L3"], "expected": ["1110", "0111", "1011", "1101"], "cycle": True},
+                    ],
+                },
+                "子题3：3亮1暗右移流水灯",
+                "sub_3",
+            ),
+        ]
+        for nl, sim_kw, title, sid in boards:
+            rs = self._call(sess, "simulate_netlist", netlist=nl, **sim_kw)
+            self.assertTrue(rs["ok"], rs)
+            if sid == "sub_3":
+                pol = app._get_led_active_polarities(sess["draft_netlist"])
+                self.assertEqual([pol[f"L{j}"] for j in range(4)], [1] * 4)
+            rr = self._call(sess, "render_schematic")
+            self.assertTrue(rr["ok"], rr)
+            self.assertTrue(rr.get("requirements_verified"), rr)
+            ra = self._call(sess, "archive_subboard", title=title, subtask_id=sid)
+            self.assertTrue(ra["ok"], ra)
+        fg = app._evaluate_delivery_gate(sess, mode="final")
+        self.assertTrue(fg["delivery_complete"], fg)
+
+    def test_t11_multi_subtask_isolation_identical_fp_and_followup_clarification(self):
+        sess = self._new_sess("1. 用 74HC74 构成两位异步加法计数器，4 分频。2. 用 74HC74 构成两位异步加法计数器，4 分频。")
+        app._sync_task_checklist(sess, "另外所有电路都要求自启动")
+        scope1 = app._resolve_requirement_scope(sess, frozen_subtask_id="sub_1")
+        self.assertIn("self_start", {r["kind"] for r in scope1["effective_requirements"]})
+        up_nl = self._make_async_2bit_counter(trigger_pin="Q_N")
+        for sid_x in ("sub_1", "sub_2"):
+            rs = self._call(
+                sess,
+                "simulate_netlist",
+                netlist=up_nl,
+                cycles=12,
+                reset_cycles=1,
+                check_self_start=True,
+                assertions=[
+                    {"type": "freq_div", "output": "Q1", "divisor": 4},
+                    {"type": "output_vector_sequence", "outputs": ["Q1", "Q0"], "expected": ["00", "01", "10", "11"], "cycle": True},
+                    {"type": "self_start", "expected": True},
+                ],
+            )
+            self.assertTrue(rs["ok"], rs)
+            self.assertTrue(self._call(sess, "render_schematic")["ok"])
+            ra = self._call(sess, "archive_subboard", title=f"板 {sid_x}", subtask_id=sid_x)
+            self.assertTrue(ra["ok"], ra)
+        self.assertEqual(len(sess["completed_boards"]), 2)
+
+    def test_t12_unarchived_last_board_and_legacy_empty_verified_ids_blocked(self):
+        # 12a: Legacy resumed session with status='completed' and verified_requirement_ids=[]
+        sess_leg = self._new_sess(self._exp5_prompt())
+        for st in app._get_session_subtasks(sess_leg):
+            st["status"] = "completed"
+            st["verified_requirement_ids"] = []
+        fg_leg = app._evaluate_delivery_gate(sess_leg, mode="final")
+        self.assertFalse(fg_leg["delivery_complete"])
+        self.assertEqual(fg_leg["block_code"], "REQUIREMENT_UNVERIFIED")
+        self.assertTrue(bool(fg_leg["incomplete_legacy_subtasks"]))
+
+        # 12b: Last board rendered without verifying mandatory requirements
+        sess_last = self._new_sess("1. 与非门构成基本 RS 触发器，构成消抖动开关。2. 用 74HC74 构成两位异步二进制加法计数器，实现 4 分频。")
+        self.assertTrue(
+            self._call(
+                sess_last,
+                "simulate_netlist",
+                netlist=self._make_nand_rs("74HC00"),
+                mode="seq",
+                cycles=6,
+                reset_cycles=0,
+                vectors=[{"S_N": s, "R_N": r} for s, r in [(1, 0), (1, 1), (0, 1), (1, 1), (1, 0), (1, 1)]],
+                assertions=[{"type": "output_sequence", "output": "Q", "expected": "001100", "contains": False}],
+            )["ok"]
+        )
+        self._call(sess_last, "render_schematic")
+        self.assertTrue(self._call(sess_last, "archive_subboard", title="sub1", subtask_id="sub_1")["ok"])
+        up_nl = self._make_async_2bit_counter(trigger_pin="Q_N")
+        self._call(sess_last, "simulate_netlist", netlist=up_nl, cycles=12, reset_cycles=1, assertions=[{"type": "freq_div", "output": "Q1", "divisor": 4}])
+        self._call(sess_last, "render_schematic")
+        fg_last = app._evaluate_delivery_gate(sess_last, mode="final")
+        self.assertFalse(fg_last["delivery_complete"])
+        self.assertEqual(fg_last["block_code"], "REQUIREMENT_UNVERIFIED")
+
+    # ---- Codex R27 Red-Team Counterexample Regressions (P0-01..P0-07, P1-01..P1-07) ----
+
+    def test_codex_p0_01_sim_only_cannot_archive_or_complete(self):
+        sess = self._new_sess("用与非门构成基本 RS 触发器，构成消抖动开关")
+        nl = self._make_nand_rs("74HC00")
+        r_ren = self._call(sess, "render_schematic", netlist=nl)
+        self.assertTrue(r_ren["ok"], r_ren)
+        self.assertFalse(r_ren.get("requirements_verified"))
+        r_arch = self._call(sess, "archive_subboard", title="RS 仅渲染")
+        self.assertFalse(r_arch["ok"], r_arch)
+        self.assertEqual(r_arch.get("code"), "SPEC_PASS_REQUIRED")
+        self.assertFalse(app._evaluate_delivery_gate(sess, mode="final")["delivery_complete"])
+
+    def test_codex_p0_02_optional_subtask_and_forged_history_blocked(self):
+        # Optional subtask cannot satisfy required subtask
+        sess_opt = self._new_sess("1. 设计8分频电路。2. （选做）设计4分频电路。")
+        rb = self._call(sess_opt, "build_seq_module", kind="frequency_divider", divisor=4, output="OUT")
+        self.assertTrue(rb.get("applied"), rb)
+        self._call(sess_opt, "simulate_netlist", cycles=16, reset_cycles=1, assertions=[{"type": "freq_div", "output": "OUT", "divisor": 4}])
+        r_ren = self._call(sess_opt, "render_schematic")
+        self.assertTrue(r_ren["ok"], r_ren)
+        sess_opt["draft_netlist"]["title"] = "子题2：4分频"
+        fg_opt = app._evaluate_delivery_gate(sess_opt, mode="final")
+        self.assertFalse(fg_opt["delivery_complete"], fg_opt)
+
+        # Forged verified_requirement_ids with SIM_ONLY / mismatched board MUST fail
+        sess_fg = self._new_sess(self._exp5_prompt())
+        for idx, st in enumerate(app._get_session_subtasks(sess_fg), 1):
+            st["status"] = "completed"
+            st["board_id"] = f"board_{idx}"
+            st["verified_requirement_ids"] = [r["id"] for r in (st.get("requirements") or [])]
+        sess_fg["completed_boards"] = [
+            {"board_id": "board_1", "subtask_id": "sub_1", "tier": "SIM_ONLY", "svg": "<svg/>", "elec_fp": "x"}
+        ]
+        fg_forg = app._evaluate_delivery_gate(sess_fg, mode="final")
+        self.assertFalse(fg_forg["delivery_complete"], fg_forg)
+        self.assertEqual(fg_forg["block_code"], "REQUIREMENT_UNVERIFIED")
+
+    def test_codex_p0_03_and_p1_06_multiline_exact_period_state_vs_output_and_hash_id(self):
+        # Multiline vector contract stays 'requirement'
+        sess_ml = self._new_sess("按 Q0、Q1 输出：\n00→01→10→11 循环")
+        up_nl = self._make_async_2bit_counter(trigger_pin="Q_N")
+        a_ml = {"type": "output_vector_sequence", "outputs": ["Q0", "Q1"], "expected": ["00", "01", "10", "11"], "cycle": True}
+        self.assertEqual(app._classify_assertion_source(a_ml, sess_ml, up_nl), "requirement")
+
+        # 4-state cycle MUST NOT satisfy 3-state cyclic vector contract
+        sess_3 = self._new_sess("按 Q1、Q0 输出 00→01→10 循环")
+        self._call(
+            sess_3,
+            "simulate_netlist",
+            netlist=up_nl,
+            cycles=12,
+            reset_cycles=1,
+            assertions=[{"type": "output_vector_sequence", "outputs": ["Q1", "Q0"], "expected": ["00", "01", "10", "11"], "cycle": True}],
+        )
+        st3 = app._evaluate_requirement_states(sess_3, up_nl, sess_3["last_sim"])
+        self.assertFalse(any(it["kind"] == "output_vector_sequence" and it["state"] == "VERIFIED" for it in st3["items"]), st3)
+
+        # Single output + 2-bit internal state_sequence MUST NOT satisfy output_vector_sequence
+        sess_1o = self._new_sess("输出必须为 00→10→01→11 循环")
+        nl_1o = self._make_async_2bit_counter(trigger_pin="Q_N")
+        nl_1o["outputs"] = [{"name": "Y", "net": "Q0"}]
+        self._call(
+            sess_1o,
+            "simulate_netlist",
+            netlist=nl_1o,
+            cycles=12,
+            reset_cycles=1,
+            assertions=[{"type": "state_sequence", "expected": ["00", "10", "01", "11"], "cycle": True}],
+        )
+        st1o = app._evaluate_requirement_states(sess_1o, nl_1o, sess_1o["last_sim"])
+        self.assertFalse(any(it["kind"] == "output_vector_sequence" and it["state"] == "VERIFIED" for it in st1o["items"]), st1o)
+
+        # Internal state-transition prose MUST NOT be mis-extracted as output vector contract
+        ext_st = app._extract_general_requirements("状态按 00→01→10→11 跳转，输出 Y 仅在 11 时为 1")
+        self.assertFalse(any(r.get("kind") == "output_vector_sequence" for r in ext_st), ext_st)
+
+        # Negated '不循环' -> cyclic=False; long sequences sharing 8-state prefix get distinct IDs
+        ext_nc = app._extract_required_vector_sequences("按 Q0、Q1 输出 00→01→10→11 不循环")
+        self.assertTrue(ext_nc and ext_nc[0]["params"]["cyclic"] is False, ext_nc)
+        seq_a = "→".join(["00", "01", "10", "11", "00", "01", "10", "11", "00"])
+        seq_b = "→".join(["00", "01", "10", "11", "00", "01", "10", "11", "11"])
+        ea = app._extract_required_vector_sequences(f"输出向量 {seq_a} 循环")
+        eb = app._extract_required_vector_sequences(f"输出向量 {seq_b} 循环")
+        self.assertNotEqual(ea[0]["id"], eb[0]["id"])
+
+    def test_codex_p0_04_and_p1_04_3bit_partial_slice_mod5_161_and_qn_polarity(self):
+        # 3-bit async counter with FFB.Q -> FFC.CLK reversed MUST FAIL even if low 2 bits pass
+        nl_3b = {
+            "title": "3位高位接反计数器",
+            "components": [
+                {"id": "FFA", "chip": "74HC74", "unit": "A"},
+                {"id": "FFB", "chip": "74HC74", "unit": "B"},
+                {"id": "FFC", "chip": "74HC74", "unit": "A"},
+            ],
+            "inputs": [{"name": "CLK", "kind": "clock", "default": 0}, {"name": "RST_N", "kind": "reset_n", "default": 1}],
+            "outputs": [{"name": "Q0", "net": "Q0"}, {"name": "Q1", "net": "Q1"}, {"name": "Q2", "net": "Q2"}],
+            "nets": [
+                {"name": "CLK", "nodes": ["CLK", "FFA.CLK"]},
+                {"name": "RST_N", "nodes": ["RST_N", "FFA.CLR_N", "FFB.CLR_N", "FFC.CLR_N"]},
+                {"name": "VCC", "nodes": ["VCC", "FFA.PRE_N", "FFB.PRE_N", "FFC.PRE_N"]},
+                {"name": "Q0", "nodes": ["FFA.Q"]},
+                {"name": "Q0_N", "nodes": ["FFA.Q_N", "FFA.D", "FFB.CLK"]},
+                {"name": "Q1", "nodes": ["FFB.Q", "FFC.CLK"]},
+                {"name": "Q1_N", "nodes": ["FFB.Q_N", "FFB.D"]},
+                {"name": "Q2", "nodes": ["FFC.Q"]},
+                {"name": "Q2_N", "nodes": ["FFC.Q_N", "FFC.D"]},
+            ],
+        }
+        sess_3b = self._new_sess("用 74HC74 构成三位异步二进制加法计数器")
+        sess_3b["inventory_overrides"] = {"74HC74": 3}
+        r_3b = self._call(
+            sess_3b,
+            "simulate_netlist",
+            netlist=nl_3b,
+            cycles=16,
+            reset_cycles=1,
+            assertions=[{"type": "output_vector_sequence", "outputs": ["Q1", "Q0"], "expected": ["00", "01", "10", "11"], "cycle": True}],
+        )
+        self.assertFalse(r_3b["ok"], r_3b)
+        st_3b = app._evaluate_requirement_states(sess_3b, nl_3b, sess_3b["last_sim"])
+        self.assertTrue(any(c.get("id") == "counter_dir:up" for c in st_3b["contradicted"]), st_3b)
+
+        # Mod-5 74HC161 up-counter MUST verify counter_dir:up (not forced to 16 states!)
+        sess_m5 = self._new_sess("用 74HC161 构成模 5 加法计数器")
+        rm5 = self._call(sess_m5, "build_seq_module", kind="counter_stage", id="U1", chip="74HC161", modulus=5, direction="up")
+        self.assertTrue(rm5.get("applied"), rm5)
+        self._call(
+            sess_m5,
+            "patch_netlist",
+            add_outputs=[{"name": f"Q{i}", "net": f"U1_Q{i}"} for i in range(4)],
+        )
+        rs_m5 = self._call(
+            sess_m5,
+            "simulate_netlist",
+            cycles=16,
+            reset_cycles=1,
+            assertions=[
+                {"type": "period", "expected": 5},
+                {"type": "output_vector_sequence", "outputs": ["Q3", "Q2", "Q1", "Q0"], "expected": ["0000", "0001", "0010", "0011", "0100"], "cycle": True},
+            ],
+        )
+        self.assertTrue(rs_m5["ok"], rs_m5)
+        st_m5 = app._evaluate_requirement_states(sess_m5, sess_m5["draft_netlist"], sess_m5["last_sim"])
+        self.assertIn("加法计数方向", st_m5["verified"], st_m5)
+
+        # Q_N-output 74HC74 up-counter (FFA.Q->FFB.CLK with outputs on Q_N) passes with internal state_sequence!
+        nl_qn = {
+            "title": "QN 输出加法计数器",
+            "components": [{"id": "FFA", "chip": "74HC74", "unit": "A"}, {"id": "FFB", "chip": "74HC74", "unit": "B"}],
+            "inputs": [{"name": "CLK", "kind": "clock", "default": 0}, {"name": "RST_N", "kind": "reset_n", "default": 1}],
+            "outputs": [{"name": "N0", "net": "N0"}, {"name": "N1", "net": "N1"}],
+            "nets": [
+                {"name": "CLK", "nodes": ["CLK", "FFA.CLK"]},
+                {"name": "RST_N", "nodes": ["RST_N", "FFA.CLR_N", "FFB.CLR_N"]},
+                {"name": "VCC", "nodes": ["VCC", "FFA.PRE_N", "FFB.PRE_N"]},
+                {"name": "Q0", "nodes": ["FFA.Q", "FFB.CLK"]},
+                {"name": "N0", "nodes": ["FFA.Q_N", "FFA.D"]},
+                {"name": "Q1", "nodes": ["FFB.Q"]},
+                {"name": "N1", "nodes": ["FFB.Q_N", "FFB.D"]},
+            ],
+        }
+        sess_qn = self._new_sess("用 74HC74 构成两位异步加法计数器")
+        r_qn = self._call(
+            sess_qn,
+            "simulate_netlist",
+            netlist=nl_qn,
+            cycles=12,
+            reset_cycles=1,
+            assertions=[{"type": "state_sequence", "expected": ["00", "11", "01", "10"], "cycle": True}],
+        )
+        self.assertTrue(r_qn["ok"], r_qn)
+        st_qn = app._evaluate_requirement_states(sess_qn, nl_qn, sess_qn["last_sim"])
+        self.assertIn("加法计数方向", st_qn["verified"], st_qn)
+
+    def test_codex_p0_05_masked_and_debug_only_device_rejected(self):
+        sess = self._new_sess("使用 74HC161 设计 4 分频电路")
+        nl_masked = {
+            "title": "假耦合 161",
+            "components": [
+                {"id": "FFA", "chip": "74HC74", "unit": "A"},
+                {"id": "FFB", "chip": "74HC74", "unit": "B"},
+                {"id": "U1", "chip": "74HC161", "unit": "A"},
+                {"id": "G1", "chip": "74HC00", "unit": "A"},
+            ],
+            "inputs": [{"name": "CLK", "kind": "clock", "default": 0}, {"name": "RST_N", "kind": "reset_n", "default": 1}],
+            "outputs": [{"name": "OUT", "net": "Q1"}, {"name": "DEBUG", "net": "U1_Q0"}],
+            "nets": [
+                {"name": "CLK", "nodes": ["CLK", "FFA.CLK", "U1.CLK"]},
+                {"name": "RST_N", "nodes": ["RST_N", "FFA.CLR_N", "FFB.CLR_N", "U1.CLR_N"]},
+                {"name": "VCC", "nodes": ["VCC", "FFB.PRE_N", "U1.LD_N", "U1.ENP", "U1.ENT"]},
+                {"name": "GND", "nodes": ["GND", "U1.D0", "U1.D1", "U1.D2", "U1.D3", "G1.B"]},
+                {"name": "Q0_N", "nodes": ["FFA.Q_N", "FFA.D", "FFB.CLK"]},
+                {"name": "Q1", "nodes": ["FFB.Q"]},
+                {"name": "Q1_N", "nodes": ["FFB.Q_N", "FFB.D"]},
+                {"name": "U1_Q0", "nodes": ["U1.Q0", "G1.A"]},
+                {"name": "MASKED_PRE", "nodes": ["G1.Y", "FFA.PRE_N"]},
+            ],
+        }
+        r = self._call(
+            sess,
+            "simulate_netlist",
+            netlist=nl_masked,
+            cycles=16,
+            reset_cycles=1,
+            assertions=[{"type": "freq_div", "output": "OUT", "divisor": 4}],
+        )
+        self.assertTrue(r["ok"], r)
+        st = app._evaluate_requirement_states(sess, nl_masked, sess["last_sim"])
+        self.assertTrue(any(it["id"].startswith("req_dev:74HC161") and it["state"] == "UNVERIFIED" for it in st["items"]), st)
+
+    def test_codex_p0_06_global_and_targeted_followup_and_title_locking(self):
+        sess = self._new_sess(self._exp5_prompt())
+        # Draft title with '子题1' MUST NOT jump to sub_3 even if it mentions '右移流水灯'
+        sub = app._resolve_active_subtask(sess, {"title": "子题1：右移流水灯"})
+        self.assertEqual(sub["id"], "sub_1")
+
+        # Global follow-up applies to sub_1
+        app._sync_task_checklist(sess, "另外所有电路都要求 4 分频")
+        sc1 = app._resolve_requirement_scope(sess, frozen_subtask_id="sub_1")
+        self.assertIn("freq_div", {r["kind"] for r in sc1["effective_requirements"]})
+
+        # Targeted follow-up applies ONLY to sub_2 (NOT sub_1!)
+        app._sync_task_checklist(sess, "另外，子题2要求自启动")
+        sc1_b = app._resolve_requirement_scope(sess, frozen_subtask_id="sub_1")
+        sc2_b = app._resolve_requirement_scope(sess, frozen_subtask_id="sub_2")
+        self.assertNotIn("self_start", {r["kind"] for r in sc1_b["effective_requirements"]})
+        self.assertIn("self_start", {r["kind"] for r in sc2_b["effective_requirements"]})
+
+    def test_codex_p0_07_and_p1_03_strict_perm_atomic_budget_and_legacy_migration(self):
+        # 3-state -> 4-state NOT a bit-order permutation
+        self.assertFalse(app._is_valid_bit_order_permutation(["00", "01", "10"], ["00", "10", "01", "11"], orig_cyclic=True, cand_cyclic=True))
+        # cycle=False -> True rotation upgrade rejected
+        self.assertFalse(app._is_valid_bit_order_permutation(["01", "10", "11", "00"], ["00", "01", "10", "11"], orig_cyclic=False, cand_cyclic=True))
+
+        # Contradiction MUST prevent consuming 1-shot correction budget!
+        sess = self._new_sess("1. RS 消抖。2. 用 74HC74 构成两位异步加法计数器，4 分频。")
+        sess["active_subtask_id"] = "sub_2"
+        down_nl = self._make_async_2bit_counter(trigger_pin="Q")
+        self._call(
+            sess,
+            "simulate_netlist",
+            netlist=down_nl,
+            cycles=9,
+            reset_cycles=1,
+            assertions=[{"type": "state_sequence", "expected": ["00", "01", "10", "11"]}],
+        )
+        self.assertEqual(sess.get("consumed_correction_keys") or [], [])
+        self.assertEqual(sess.get("model_assertion_corrections") or [], [])
+
+        # P1-03: Legacy unnormalized JSON sig migrates without SPEC_CONTRACT_DRIFT
+        sess_leg = self._new_sess("1. RS 消抖。2. 用 74HC74 构成两位异步加法计数器，4 分频。")
+        sess_leg["active_subtask_id"] = "sub_2"
+        up_nl = self._make_async_2bit_counter(trigger_pin="Q_N")
+        elec_fp = app._canonical_netlist_fp(up_nl)
+        legacy_a = {"type": "output_vector_sequence", "outputs": ["Q0", "Q1"], "expected": ["00", "10", "01", "11"]}
+        legacy_sig = json.dumps(legacy_a, sort_keys=True, ensure_ascii=False)
+        sess_leg["session_failed_obligations"] = [{
+            "sig": legacy_sig, "type": "output_vector_sequence", "source": "model",
+            "subtask_id": "sub_2", "assertion": legacy_a, "min_cycles": 9, "rev": 1, "elec_fp": elec_fp,
+        }]
+        sess_leg["failed_spec_keys"] = [elec_fp]
+        sess_leg["failed_spec_assertions"] = {elec_fp: [legacy_sig]}
+        r_mig = self._call(
+            sess_leg,
+            "simulate_netlist",
+            netlist=up_nl,
+            cycles=9,
+            reset_cycles=1,
+            assertions=[{"type": "output_vector_sequence", "outputs": ["Q0", "Q1"], "expected": ["00", "10", "01", "11"], "cycle": True}],
+        )
+        self.assertTrue(r_mig["ok"], r_mig)
+        self.assertEqual(sess_leg["session_failed_obligations"], [])
+
+    def test_codex_p1_01_and_p1_02_same_fp_subtasks_independent_budget_and_cache(self):
+        sess = self._new_sess("1. 用 74HC74 构成两位异步加法计数器，4 分频。2. 用 74HC74 构成两位异步加法计数器，4 分频。")
+        up_nl = self._make_async_2bit_counter(trigger_pin="Q_N")
+        for sid_x in ("sub_1", "sub_2"):
+            self._call(
+                sess,
+                "simulate_netlist",
+                netlist=up_nl,
+                cycles=9,
+                reset_cycles=1,
+                assertions=[{"type": "output_vector_sequence", "outputs": ["Q0", "Q1"], "expected": ["00", "01", "10", "11"], "cycle": True}],
+            )
+            r_fix = self._call(
+                sess,
+                "simulate_netlist",
+                cycles=9,
+                reset_cycles=1,
+                assertions=[
+                    {"type": "freq_div", "output": "Q1", "divisor": 4},
+                    {"type": "output_vector_sequence", "outputs": ["Q0", "Q1"], "expected": ["00", "10", "01", "11"], "cycle": True},
+                ],
+            )
+            self.assertTrue(r_fix["ok"], (sid_x, r_fix))
+            self.assertTrue(self._call(sess, "render_schematic")["ok"])
+            self.assertTrue(self._call(sess, "archive_subboard", title=f"板 {sid_x}", subtask_id=sid_x)["ok"])
+        self.assertEqual(len(sess["model_assertion_corrections"]), 2)
+        # Positive evidence cache cleared on archive: a new freq_div-only run on same netlist must NOT inherit direction!
+        self._call(sess, "simulate_netlist", netlist=up_nl, cycles=9, reset_cycles=1, assertions=[{"type": "freq_div", "output": "Q1", "divisor": 4}])
+        st_fresh = app._evaluate_requirement_states(sess, up_nl, sess["last_sim"], explicit_subtask_id="sub_2")
+        self.assertIn("加法计数方向", st_fresh["unverified"], st_fresh)
+
+    def test_codex_p1_05_device_negation_freedom_and_sync_role(self):
+        ext_neg = app._extract_general_requirements("不用 74HC74，采用 74HC161 设计 4 分频")
+        dev_ids_neg = {r["id"] for r in ext_neg if r["kind"] == "required_device"}
+        self.assertFalse(any("74HC74" in d for d in dev_ids_neg), dev_ids_neg)
+        self.assertTrue(any("74HC161" in d for d in dev_ids_neg), dev_ids_neg)
+
+        ext_free = app._extract_general_requirements("器件不限。可用 74HC161 设计 4 分频")
+        self.assertFalse(any(r["kind"] == "required_device" for r in ext_free), ext_free)
+
+        ext_sync = app._extract_general_requirements("用 74HC74 构成同步 4 分频计数器")
+        sync_devs = [r for r in ext_sync if r["kind"] == "required_device"]
+        self.assertTrue(sync_devs and sync_devs[0]["params"]["role"] != "async_counter", sync_devs)
+
+    def test_codex_p1_07_release_bundle_auditor(self):
+        import importlib.util, tempfile, zipfile
+        aud_path = Path(__file__).resolve().parent.parent / "packaging" / "audit_release_bundle.py"
+        spec = importlib.util.spec_from_file_location("audit_release_bundle", aud_path)
+        aud = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(aud)
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            clean_dir = root / "clean"
+            (clean_dir / "_internal" / "pythonnet" / "runtime").mkdir(parents=True)
+            (clean_dir / "DigitalLogicAgent.exe").write_bytes(b"MZ")
+            (clean_dir / "_internal" / "python312.dll").write_bytes(b"MZ")
+            (clean_dir / "_internal" / "pythonnet" / "runtime" / "Python.Runtime.dll").write_bytes(b"MZ")
+            self.assertEqual(aud.audit_directory(clean_dir, "windows"), [])
+            # Nested private/GPL files & stray binaries MUST be caught!
+            dirty_dir = root / "dirty"
+            (dirty_dir / "_internal" / "runtime").mkdir(parents=True)
+            (dirty_dir / "_internal" / "data").mkdir(parents=True)
+            (dirty_dir / "DigitalLogicAgent.exe").write_bytes(b"MZ")
+            (dirty_dir / "_internal" / "runtime" / "iverilog.exe").write_bytes(b"MZ")
+            (dirty_dir / "_internal" / "data" / "settings.json.bak").write_text("{}", encoding="utf-8")
+            (dirty_dir / "_internal" / "stray_evil.dll").write_bytes(b"MZ")
+            (dirty_dir / "_internal" / "stray_ext.pyd").write_bytes(b"MZ")
+            (dirty_dir / ".env").write_text("KEY=1", encoding="utf-8")
+            v = aud.audit_directory(dirty_dir, "windows")
+            self.assertGreaterEqual(len(v), 5, v)
+            self.assertTrue(any("stray_evil.dll" in x for x in v), v)
+            self.assertTrue(any("stray_ext.pyd" in x for x in v), v)
+            zpath = root / "dirty.zip"
+            with zipfile.ZipFile(zpath, "w") as zf:
+                zf.writestr("_internal/runtime/iverilog.exe", b"MZ")
+                zf.writestr("_internal/unknown.dll", b"MZ")
+                zf.writestr("settings.json.bak", "{}")
+            vz = aud.audit_zip(zpath, "windows")
+            self.assertGreaterEqual(len(vz), 3, vz)
+            # macOS clean vs stray dylib / Mach-O outside Contents/Frameworks
+            mac_clean = root / "DigitalLogicAgent.app"
+            (mac_clean / "Contents" / "MacOS").mkdir(parents=True)
+            (mac_clean / "Contents" / "Frameworks").mkdir(parents=True)
+            (mac_clean / "Contents" / "MacOS" / "DigitalLogicAgent").write_bytes(b"\xcf\xfa\xed\xfeAAAA")
+            (mac_clean / "Contents" / "Frameworks" / "libpython3.12.dylib").write_bytes(b"\xcf\xfa\xed\xfeBBBB")
+            self.assertEqual(aud.audit_directory(mac_clean, "macos"), [])
+            mac_dirty = root / "Dirty.app"
+            (mac_dirty / "Contents" / "Resources").mkdir(parents=True)
+            (mac_dirty / "Contents" / "Resources" / "sneaky.dylib").write_bytes(b"\xcf\xfa\xed\xfeCCCC")
+            (mac_dirty / "Contents" / "Resources" / "vvp_bin").write_bytes(b"\xcf\xfa\xed\xfeDDDD")
+            vm = aud.audit_directory(mac_dirty, "macos")
+            self.assertGreaterEqual(len(vm), 2, vm)
+
+    def test_r27v3_p0a_archive_evidence_forgery_and_single_task(self):
+        sess = self._new_sess("设计 4 分频电路")
+        r_b = self._call(sess, "build_seq_module", kind="frequency_divider", divisor=4)
+        self.assertTrue(r_b["ok"], r_b)
+        r_s = self._call(sess, "simulate_netlist", cycles=16, reset_cycles=1, assertions=[{"type": "freq_div", "output": "OUT", "divisor": 4}])
+        self.assertTrue(r_s["ok"], r_s)
+        self.assertTrue(self._call(sess, "render_schematic")["ok"])
+        self.assertTrue(self._call(sess, "archive_subboard", title="4分频板", clear_draft=True)["ok"])
+        # Valid single-task archived board passes initially
+        g0 = app._evaluate_delivery_gate(sess, None, None, mode="final")
+        self.assertTrue(g0["delivery_complete"], g0)
+        # Adding a new requirement invalidates old archive_evidence revision!
+        app._sync_task_checklist(sess, "另外所有电路都要求自启动")
+        g1 = app._evaluate_delivery_gate(sess, None, None, mode="final")
+        self.assertFalse(g1["delivery_complete"], g1)
+        # SIM_ONLY single board must NOT pass
+        sess_bad = self._new_sess("设计 4 分频电路")
+        sess_bad["completed_boards"] = [{"tier": "SIM_ONLY"}]
+        self.assertFalse(app._evaluate_delivery_gate(sess_bad, None, None, mode="final")["delivery_complete"])
+        # Tampered multi-subtask netlist / revision=0 / empty elec_fp must NOT pass
+        sess_m = self._new_sess("1. 设计 4 分频电路。2. 设计 4 分频电路。")
+        self._call(sess_m, "build_seq_module", kind="frequency_divider", divisor=4)
+        self._call(sess_m, "simulate_netlist", cycles=16, reset_cycles=1, assertions=[{"type": "freq_div", "output": "OUT", "divisor": 4}])
+        self._call(sess_m, "render_schematic")
+        self.assertTrue(self._call(sess_m, "archive_subboard", title="板1", subtask_id="sub_1")["ok"])
+        self._call(sess_m, "build_seq_module", kind="frequency_divider", divisor=4)
+        self._call(sess_m, "simulate_netlist", cycles=16, reset_cycles=1, assertions=[{"type": "freq_div", "output": "OUT", "divisor": 4}])
+        self._call(sess_m, "render_schematic")
+        self.assertTrue(self._call(sess_m, "archive_subboard", title="板2", subtask_id="sub_2")["ok"])
+        self.assertTrue(app._evaluate_delivery_gate(sess_m, None, None, mode="final")["delivery_complete"])
+        sess_m["completed_boards"][0]["netlist"]["title"] = "changed"
+        sess_m["completed_boards"][0]["netlist"]["components"].append({"id": "EXTRA", "chip": "74HC04", "unit": "A"})
+        self.assertFalse(app._evaluate_delivery_gate(sess_m, None, None, mode="final")["delivery_complete"])
+
+    def test_r27v3_p0b_short_window_spoof_cyclic_vector_rejected(self):
+        sess = self._new_sess("按 Q1、Q0 输出 00→01→10 循环")
+        up_nl = self._make_async_2bit_counter(trigger_pin="Q_N")
+        r = self._call(
+            sess,
+            "simulate_netlist",
+            netlist=up_nl,
+            cycles=3,
+            reset_cycles=1,
+            assertions=[{"type": "output_vector_sequence", "outputs": ["Q1", "Q0"], "expected": ["00", "01", "10"], "cycle": True}],
+        )
+        self.assertTrue(r["ok"], r)
+        st = app._evaluate_requirement_states(sess, up_nl, sess["last_sim"])
+        vec_items = [it for it in st["items"] if it["kind"] == "output_vector_sequence"]
+        self.assertTrue(vec_items and vec_items[0]["state"] == "UNVERIFIED", st)
+        self.assertTrue(self._call(sess, "render_schematic")["ok"])
+        ar = self._call(sess, "archive_subboard", title="短窗口伪周期")
+        self.assertFalse(ar["ok"], ar)
+
+    def test_r27v3_p0c_vector_syntax_and_when_inputs(self):
+        r1 = app._extract_required_vector_sequences("按 Q0、Q1 输出：\n00、01、10、11 循环")
+        self.assertTrue(r1 and r1[0]["params"]["expected"] == ["00", "01", "10", "11"], r1)
+        r2 = app._extract_required_vector_sequences("输出（Q0,Q1）：（00）→（01）→（10）→（11）循环")
+        self.assertTrue(r2 and r2[0]["params"]["expected"] == ["00", "01", "10", "11"] and r2[0]["params"]["outputs"] == ["Q0", "Q1"], r2)
+        r3 = app._extract_required_vector_sequences("按 Q0、Q1 输出 00→01→\n10→11 循环")
+        self.assertTrue(r3 and r3[0]["params"]["expected"] == ["00", "01", "10", "11"], r3)
+        ra = app._extract_required_vector_sequences("当 A=1 时按 Q1、Q0 输出 00→01→10→11 循环")
+        rb = app._extract_required_vector_sequences("当 A=0 时按 Q1、Q0 输出 00→01→10→11 循环")
+        self.assertTrue(ra and rb and ra[0]["id"] != rb[0]["id"], (ra, rb))
+        sess = self._new_sess("当 A=1 时按 Q1、Q0 输出 00→01→10→11 循环")
+        up_nl = self._make_async_2bit_counter(trigger_pin="Q_N")
+        self._call(
+            sess,
+            "simulate_netlist",
+            netlist=up_nl,
+            cycles=12,
+            reset_cycles=1,
+            assertions=[{"type": "output_vector_sequence", "outputs": ["Q1", "Q0"], "expected": ["00", "01", "10", "11"], "cycle": True}],
+        )
+        st = app._evaluate_requirement_states(sess, up_nl, sess["last_sim"])
+        vec_items = [it for it in st["items"] if it["kind"] == "output_vector_sequence"]
+        self.assertTrue(vec_items and vec_items[0]["state"] == "UNVERIFIED", st)
+
+    def test_r27v3_p0d_explicit_bit_width_enforced(self):
+        sess = self._new_sess("用 74HC74 构成三位异步二进制加法计数器")
+        up_2bit = self._make_async_2bit_counter(trigger_pin="Q_N")
+        self._call(
+            sess,
+            "simulate_netlist",
+            netlist=up_2bit,
+            cycles=12,
+            reset_cycles=1,
+            assertions=[{"type": "output_vector_sequence", "outputs": ["Q1", "Q0"], "expected": ["00", "01", "10", "11"], "cycle": True}],
+        )
+        st = app._evaluate_requirement_states(sess, up_2bit, sess["last_sim"])
+        self.assertIn("加法计数方向", st["unverified"], st)
+        self.assertTrue(any(it["kind"] == "required_device" and it["state"] == "UNVERIFIED" for it in st["items"]), st)
+
+    def test_r27v3_p0e_debug_bypass_and_double_inverter_rejected(self):
+        sess = self._new_sess("使用 74HC161 设计 4 分频电路")
+        nl_masked = {
+            "title": "假耦合 161",
+            "components": [
+                {"id": "FFA", "chip": "74HC74", "unit": "A"},
+                {"id": "FFB", "chip": "74HC74", "unit": "B"},
+                {"id": "U1", "chip": "74HC161", "unit": "A"},
+                {"id": "G1", "chip": "74HC00", "unit": "A"},
+            ],
+            "inputs": [{"name": "CLK", "kind": "clock", "default": 0}, {"name": "RST_N", "kind": "reset_n", "default": 1}],
+            "outputs": [{"name": "OUT", "net": "Q1"}, {"name": "DEBUG", "net": "U1_Q0"}],
+            "nets": [
+                {"name": "CLK", "nodes": ["CLK", "FFA.CLK", "U1.CLK"]},
+                {"name": "RST_N", "nodes": ["RST_N", "FFA.CLR_N", "FFB.CLR_N", "U1.CLR_N"]},
+                {"name": "VCC", "nodes": ["VCC", "FFB.PRE_N", "U1.LD_N", "U1.ENP", "U1.ENT"]},
+                {"name": "GND", "nodes": ["GND", "U1.D0", "U1.D1", "U1.D2", "U1.D3", "G1.B"]},
+                {"name": "Q0_N", "nodes": ["FFA.Q_N", "FFA.D", "FFB.CLK"]},
+                {"name": "Q1", "nodes": ["FFB.Q"]},
+                {"name": "Q1_N", "nodes": ["FFB.Q_N", "FFB.D"]},
+                {"name": "U1_Q0", "nodes": ["U1.Q0", "G1.A"]},
+                {"name": "MASKED_PRE", "nodes": ["G1.Y", "FFA.PRE_N"]},
+            ],
+        }
+        r = self._call(
+            sess,
+            "simulate_netlist",
+            netlist=nl_masked,
+            cycles=16,
+            reset_cycles=1,
+            assertions=[
+                {"type": "freq_div", "output": "OUT", "divisor": 4},
+                {"type": "freq_div", "output": "DEBUG", "divisor": 2},
+                {"type": "output_sequence", "output": "DEBUG", "expected": "0101"},
+            ],
+        )
+        self.assertTrue(r["ok"], r)
+        st = app._evaluate_requirement_states(sess, nl_masked, sess["last_sim"])
+        self.assertTrue(any(it["id"].startswith("req_dev:74HC161") and it["state"] == "UNVERIFIED" for it in st["items"]), st)
+
+        # Double NAND inverter identity buffer on 74HC74 divider output MUST be rejected!
+        sess_di = self._new_sess("使用 74HC00。设计 4 分频电路")
+        nl_di = {
+            "title": "双反相绕过",
+            "components": [
+                {"id": "FFA", "chip": "74HC74", "unit": "A"},
+                {"id": "FFB", "chip": "74HC74", "unit": "B"},
+                {"id": "G1", "chip": "74HC00", "unit": "A"},
+                {"id": "G2", "chip": "74HC00", "unit": "B"},
+            ],
+            "inputs": [{"name": "CLK", "kind": "clock", "default": 0}, {"name": "RST_N", "kind": "reset_n", "default": 1}],
+            "outputs": [{"name": "OUT", "net": "OUT_NET"}],
+            "nets": [
+                {"name": "CLK", "nodes": ["CLK", "FFA.CLK"]},
+                {"name": "RST_N", "nodes": ["RST_N", "FFA.CLR_N", "FFB.CLR_N"]},
+                {"name": "VCC", "nodes": ["VCC", "FFA.PRE_N", "FFB.PRE_N"]},
+                {"name": "Q0_N", "nodes": ["FFA.Q_N", "FFA.D", "FFB.CLK"]},
+                {"name": "Q1", "nodes": ["FFB.Q", "G1.A", "G1.B"]},
+                {"name": "Q1_N", "nodes": ["FFB.Q_N", "FFB.D"]},
+                {"name": "MID", "nodes": ["G1.Y", "G2.A", "G2.B"]},
+                {"name": "OUT_NET", "nodes": ["G2.Y"]},
+            ],
+        }
+        r_di = self._call(sess_di, "simulate_netlist", netlist=nl_di, cycles=16, reset_cycles=1, assertions=[{"type": "freq_div", "output": "OUT", "divisor": 4}])
+        self.assertTrue(r_di["ok"], r_di)
+        st_di = app._evaluate_requirement_states(sess_di, nl_di, sess_di["last_sim"])
+        self.assertTrue(any(it["id"].startswith("req_dev:74HC00") and it["state"] == "UNVERIFIED" for it in st_di["items"]), st_di)
+
+    def test_r27v3_p0f_first_turn_preamble_and_multi_target_followup(self):
+        sess = self._new_sess("所有电路都必须使用 74HC161。\n1. 设计4分频电路。\n2. 设计4分频电路。")
+        sc1 = app._resolve_requirement_scope(sess, frozen_subtask_id="sub_1")
+        sc2 = app._resolve_requirement_scope(sess, frozen_subtask_id="sub_2")
+        self.assertTrue(any("74HC161" in r["id"] for r in sc1["effective_requirements"]), sc1)
+        self.assertTrue(any("74HC161" in r["id"] for r in sc2["effective_requirements"]), sc2)
+        app._sync_task_checklist(sess, "另外，子题1要求自启动，子题2要求8分频")
+        sc1_b = app._resolve_requirement_scope(sess, frozen_subtask_id="sub_1")
+        sc2_b = app._resolve_requirement_scope(sess, frozen_subtask_id="sub_2")
+        self.assertIn("self_start", {r["kind"] for r in sc1_b["effective_requirements"]})
+        self.assertNotIn("freq_div:8", {r["id"] for r in sc1_b["effective_requirements"]})
+        self.assertNotIn("self_start", {r["kind"] for r in sc2_b["effective_requirements"]})
+        self.assertIn("freq_div:8", {r["id"] for r in sc2_b["effective_requirements"]})
+
+    def test_r27v3_p0g_two_round_contradiction_blocks_clearing_and_budget(self):
+        sess = self._new_sess("1. RS 消抖。2. 用 74HC74 构成两位异步加法计数器，4 分频。")
+        sess["active_subtask_id"] = "sub_2"
+        down_nl = self._make_async_2bit_counter(trigger_pin="Q")
+        r1 = self._call(
+            sess,
+            "simulate_netlist",
+            netlist=down_nl,
+            cycles=9,
+            reset_cycles=1,
+            assertions=[{"type": "state_sequence", "expected": ["00", "11", "10", "01"]}],
+        )
+        self.assertFalse(r1["ok"], r1)
+        self.assertEqual(len(sess.get("session_failed_obligations") or []), 1)
+        self.assertEqual(sess.get("consumed_correction_keys") or [], [])
+        # Round 2 submits a SPEC_PASS permutation candidate — MUST STILL stay blocked with 1 obligation and 0 consumed!
+        r2 = self._call(
+            sess,
+            "simulate_netlist",
+            cycles=9,
+            reset_cycles=1,
+            assertions=[{"type": "state_sequence", "expected": ["00", "11", "01", "10"]}],
+        )
+        self.assertFalse(r2["ok"], r2)
+        self.assertEqual(len(sess.get("session_failed_obligations") or []), 1, sess.get("session_failed_obligations"))
+        self.assertEqual(sess.get("consumed_correction_keys") or [], [], sess.get("consumed_correction_keys"))
+
+    def test_r27v3_p1b_clear_draft_false_does_not_leak_seq_evidence(self):
+        sess = self._new_sess("1. 设计 4 分频电路，输出序列 0110。2. 设计 4 分频电路，输出序列 0110。")
+        r_b = self._call(sess, "build_seq_module", kind="frequency_divider", divisor=4)
+        self.assertTrue(r_b["ok"], r_b)
+        r1 = self._call(
+            sess,
+            "simulate_netlist",
+            cycles=16,
+            reset_cycles=1,
+            assertions=[
+                {"type": "freq_div", "output": "OUT", "divisor": 4},
+                {"type": "output_sequence", "output": "OUT", "expected": "0110"},
+            ],
+        )
+        self.assertTrue(r1["ok"], r1)
+        self.assertTrue(self._call(sess, "render_schematic")["ok"])
+        self.assertTrue(self._call(sess, "archive_subboard", title="板1", subtask_id="sub_1", clear_draft=False)["ok"])
+        # Without clearing draft, sub_2 runs freq_div ONLY -> MUST NOT inherit sub_1's 0110!
+        r2 = self._call(sess, "simulate_netlist", cycles=16, reset_cycles=1, assertions=[{"type": "freq_div", "output": "OUT", "divisor": 4}])
+        self.assertFalse(r2["ok"], r2)
+        self.assertEqual(r2.get("code"), "SPEC_COVERAGE_INCOMPLETE", r2)
+        st2 = app._evaluate_requirement_states(sess, sess["draft_netlist"], sess["last_sim"], explicit_subtask_id="sub_2")
+        self.assertTrue(any(it["id"] == "output_seq:0110" and it["state"] == "UNVERIFIED" for it in st2["items"]), st2)
+
+    def test_r27v3_p1c_6bit_ripple_counter_direction_verified(self):
+        sess = self._new_sess("用 74HC74 构成六位异步二进制加法计数器")
+        sess["inventory_overrides"] = {"74HC74": 3}
+        nl6 = self._make_async_nbit_counter(6, trigger_pin="Q_N")
+        exp_6 = [format(i, "06b")[::-1] for i in range(64)]
+        r_s = self._call(sess, "simulate_netlist", netlist=nl6, cycles=192, reset_cycles=1, assertions=[{"type": "state_sequence", "expected": exp_6, "cycle": True}])
+        self.assertTrue(r_s["ok"], r_s)
+        st = app._evaluate_requirement_states(sess, sess["draft_netlist"], sess["last_sim"])
+        self.assertIn("加法计数方向", st["verified"], st)
+
+    def test_r27v3_p1d_msi_161_mod5_state_sequence_device_verified(self):
+        sess = self._new_sess("用 74HC161 设计模 5 加法计数器")
+        nl_m5 = {
+            "title": "74HC161 模5",
+            "components": [{"id": "U1", "chip": "74HC161", "unit": "A"}, {"id": "G1", "chip": "74HC00", "unit": "A"}],
+            "inputs": [{"name": "CLK", "kind": "clock", "default": 0}, {"name": "RST_N", "kind": "reset_n", "default": 1}],
+            "outputs": [{"name": "Q0", "net": "Q0"}, {"name": "Q1", "net": "Q1"}, {"name": "Q2", "net": "Q2"}, {"name": "Q3", "net": "Q3"}],
+            "nets": [
+                {"name": "CLK", "nodes": ["CLK", "U1.CLK"]},
+                {"name": "RST_N", "nodes": ["RST_N", "U1.CLR_N"]},
+                {"name": "VCC", "nodes": ["VCC", "U1.ENP", "U1.ENT"]},
+                {"name": "GND", "nodes": ["GND", "U1.D0", "U1.D1", "U1.D2", "U1.D3"]},
+                {"name": "Q0", "nodes": ["U1.Q0"]},
+                {"name": "Q1", "nodes": ["U1.Q1"]},
+                {"name": "Q2", "nodes": ["U1.Q2", "G1.A", "G1.B"]},
+                {"name": "Q3", "nodes": ["U1.Q3"]},
+                {"name": "LD_N", "nodes": ["G1.Y", "U1.LD_N"]},
+            ],
+        }
+        r = self._call(
+            sess,
+            "simulate_netlist",
+            netlist=nl_m5,
+            cycles=16,
+            reset_cycles=1,
+            assertions=[
+                {"type": "period", "expected": 5},
+                {"type": "state_sequence", "expected": ["0000", "0001", "0010", "0011", "0100"], "cycle": True},
+            ],
+        )
+        self.assertTrue(r["ok"], r)
+        st = app._evaluate_requirement_states(sess, nl_m5, sess["last_sim"])
+        self.assertTrue(any(it["id"].startswith("req_dev:74HC161") and it["state"] == "VERIFIED" for it in st["items"]), st)
+
+    def test_r27v3_p1e_valid_74hc00_frequency_divider_verified(self):
+        sess = self._new_sess("使用 74HC00 设计 4 分频电路")
+        r_b = self._call(sess, "build_seq_module", kind="frequency_divider", divisor=4)
+        if r_b["ok"] and any(str(c.get("chip") or "").upper() == "74HC00" for c in (sess["draft_netlist"].get("components") or [])):
+            r_s = self._call(sess, "simulate_netlist", cycles=16, reset_cycles=1, assertions=[{"type": "freq_div", "output": "OUT", "divisor": 4}])
+            self.assertTrue(r_s["ok"], r_s)
+            st = app._evaluate_requirement_states(sess, sess["draft_netlist"], sess["last_sim"])
+            self.assertTrue(any(it["id"].startswith("req_dev:74HC00") and it["state"] == "VERIFIED" for it in st["items"]), st)
+        else:
+            # Explicit NAND-feedback 74HC00-participating divider fallback
+            nl_fd00 = {
+                "title": "74HC00 参与 4 分频",
+                "components": [
+                    {"id": "U1", "chip": "74HC161", "unit": "A"},
+                    {"id": "G1", "chip": "74HC00", "unit": "A"},
+                ],
+                "inputs": [{"name": "CLK", "kind": "clock", "default": 0}, {"name": "RST_N", "kind": "reset_n", "default": 1}],
+                "outputs": [{"name": "OUT", "net": "Q1"}],
+                "nets": [
+                    {"name": "CLK", "nodes": ["CLK", "U1.CLK"]},
+                    {"name": "RST_N", "nodes": ["RST_N", "U1.CLR_N"]},
+                    {"name": "VCC", "nodes": ["VCC", "U1.ENP", "U1.ENT"]},
+                    {"name": "GND", "nodes": ["GND", "U1.D0", "U1.D1", "U1.D2", "U1.D3"]},
+                    {"name": "Q0", "nodes": ["U1.Q0", "G1.A"]},
+                    {"name": "Q1", "nodes": ["U1.Q1", "G1.B"]},
+                    {"name": "LD_N", "nodes": ["G1.Y", "U1.LD_N"]},
+                ],
+            }
+            r_s = self._call(sess, "simulate_netlist", netlist=nl_fd00, cycles=16, reset_cycles=1, assertions=[{"type": "freq_div", "output": "OUT", "divisor": 4}])
+            self.assertTrue(r_s["ok"], r_s)
+            st = app._evaluate_requirement_states(sess, nl_fd00, sess["last_sim"])
+            self.assertTrue(any(it["id"].startswith("req_dev:74HC00") and it["state"] == "VERIFIED" for it in st["items"]), st)
+
+    def test_r27v3_p1f_forbidden_device_equal_spacing_and_sync_mode(self):
+        ext = app._extract_general_requirements("不用 74HC74，采用 74HC161 设计等间隔 4 分频")
+        ids = {r["id"] for r in ext}
+        self.assertIn("forbid_dev:74HC74", ids, ext)
+        self.assertTrue(any(i.startswith("req_dev:74HC161") for i in ids), ext)
+        sess_f = self._new_sess("不用 74HC74，采用 74HC161 设计等间隔 4 分频")
+        up_74 = self._make_async_2bit_counter(trigger_pin="Q_N")
+        r_f = self._call(sess_f, "simulate_netlist", netlist=up_74, cycles=12, reset_cycles=1, assertions=[{"type": "freq_div", "output": "Q1", "divisor": 4}])
+        self.assertFalse(r_f["ok"], r_f)
+        # Sync 74HC74 requirement rejects async ripple counter
+        sess_sy = self._new_sess("用 74HC74 构成同步 4 分频计数器")
+        self._call(sess_sy, "simulate_netlist", netlist=up_74, cycles=12, reset_cycles=1, assertions=[{"type": "freq_div", "output": "Q1", "divisor": 4}])
+        st_sy = app._evaluate_requirement_states(sess_sy, up_74, sess_sy["last_sim"])
+        self.assertTrue(any(it["id"].startswith("req_dev:74HC74") and it["state"] == "UNVERIFIED" for it in st_sy["items"]), st_sy)
+
+    def test_r27v3_self_audit_closure_revs_modulo_3port_and_general_role(self):
+        # 1) Future revision 999 rejected, while targeted follow-up on sub_2 does NOT invalidate archived sub_1!
+        sess = self._new_sess("1. 设计 4 分频电路。2. 设计 4 分频电路。")
+        self._call(sess, "build_seq_module", kind="frequency_divider", divisor=4)
+        self._call(sess, "simulate_netlist", cycles=16, reset_cycles=1, assertions=[{"type": "freq_div", "output": "OUT", "divisor": 4}])
+        self._call(sess, "render_schematic")
+        self.assertTrue(self._call(sess, "archive_subboard", title="板1", subtask_id="sub_1")["ok"])
+        # Targeted follow-up on sub_2 ONLY
+        app._sync_task_checklist(sess, "另外，子题2要求自启动")
+        self._call(sess, "build_seq_module", kind="frequency_divider", divisor=4)
+        self._call(sess, "simulate_netlist", cycles=16, reset_cycles=1, check_self_start=True, assertions=[{"type": "freq_div", "output": "OUT", "divisor": 4}])
+        self._call(sess, "render_schematic")
+        self.assertTrue(self._call(sess, "archive_subboard", title="板2", subtask_id="sub_2")["ok"])
+        g_ok = app._evaluate_delivery_gate(sess, None, None, mode="final")
+        self.assertTrue(g_ok["delivery_complete"], g_ok)
+        # Forged future revision 999 MUST be rejected!
+        sess["task_requirements"]["subtasks"][0]["archive_evidence"]["requirement_revision"] = 999
+        g_fut = app._evaluate_delivery_gate(sess, None, None, mode="final")
+        self.assertFalse(g_fut["delivery_complete"], g_fut)
+
+        # 2) 4-state counter MUST NOT pass explicit 6-state cyclic requirement '00→01→10→11→00→01'
+        sess_6 = self._new_sess("按 Q1、Q0 输出 00→01→10→11→00→01 循环")
+        up_2 = self._make_async_2bit_counter(trigger_pin="Q_N")
+        self._call(
+            sess_6,
+            "simulate_netlist",
+            netlist=up_2,
+            cycles=16,
+            reset_cycles=1,
+            assertions=[{"type": "output_vector_sequence", "outputs": ["Q1", "Q0"], "expected": ["00", "01", "10", "11"], "cycle": True}],
+        )
+        st_6 = app._evaluate_requirement_states(sess_6, up_2, sess_6["last_sim"])
+        vec_6 = [it for it in st_6["items"] if it["kind"] == "output_vector_sequence"]
+        self.assertTrue(vec_6 and vec_6[0]["state"] != "VERIFIED", st_6)
+
+        # 3) 3-port comma-separated vector order ('按 Q2, Q1, Q0 输出 ...') preserves ordered=True!
+        r3p = app._extract_required_vector_sequences("按 Q2, Q1, Q0 输出 000→001→010→011→100→101→110→111 循环")
+        self.assertTrue(r3p and r3p[0]["params"]["ordered"] is True and r3p[0]["params"]["outputs"] == ["Q2", "Q1", "Q0"], r3p)
+
+        # 4) Separate-sentence / global-preamble device constraint ('使用 74HC161。设计 4 分频') still rejects DEBUG bypass!
+        sess_sep = self._new_sess("使用 74HC161。设计 4 分频电路。")
+        nl_masked = {
+            "title": "分句假耦合 161",
+            "components": [
+                {"id": "FFA", "chip": "74HC74", "unit": "A"},
+                {"id": "FFB", "chip": "74HC74", "unit": "B"},
+                {"id": "U1", "chip": "74HC161", "unit": "A"},
+                {"id": "G1", "chip": "74HC00", "unit": "A"},
+            ],
+            "inputs": [{"name": "CLK", "kind": "clock", "default": 0}, {"name": "RST_N", "kind": "reset_n", "default": 1}],
+            "outputs": [{"name": "OUT", "net": "Q1"}, {"name": "DEBUG", "net": "U1_Q0"}],
+            "nets": [
+                {"name": "CLK", "nodes": ["CLK", "FFA.CLK", "U1.CLK"]},
+                {"name": "RST_N", "nodes": ["RST_N", "FFA.CLR_N", "FFB.CLR_N", "U1.CLR_N"]},
+                {"name": "VCC", "nodes": ["VCC", "FFB.PRE_N", "U1.LD_N", "U1.ENP", "U1.ENT"]},
+                {"name": "GND", "nodes": ["GND", "U1.D0", "U1.D1", "U1.D2", "U1.D3", "G1.B"]},
+                {"name": "Q0_N", "nodes": ["FFA.Q_N", "FFA.D", "FFB.CLK"]},
+                {"name": "Q1", "nodes": ["FFB.Q"]},
+                {"name": "Q1_N", "nodes": ["FFB.Q_N", "FFB.D"]},
+                {"name": "U1_Q0", "nodes": ["U1.Q0", "G1.A"]},
+                {"name": "MASKED_PRE", "nodes": ["G1.Y", "FFA.PRE_N"]},
+            ],
+        }
+        self._call(
+            sess_sep,
+            "simulate_netlist",
+            netlist=nl_masked,
+            cycles=16,
+            reset_cycles=1,
+            assertions=[{"type": "freq_div", "output": "OUT", "divisor": 4}, {"type": "freq_div", "output": "DEBUG", "divisor": 2}],
+        )
+        st_sep = app._evaluate_requirement_states(sess_sep, nl_masked, sess_sep["last_sim"])
+        self.assertTrue(any(it["id"].startswith("req_dev:74HC161") and it["state"] == "UNVERIFIED" for it in st_sep["items"]), st_sep)
+
+        # 5) Single NAND inverter tacked onto 74HC74 4-divider output MUST NOT satisfy '使用 74HC00。设计 4 分频电路'
+        sess_si = self._new_sess("使用 74HC00。设计 4 分频电路")
+        nl_si = {
+            "title": "单反相绕过",
+            "components": [
+                {"id": "FFA", "chip": "74HC74", "unit": "A"},
+                {"id": "FFB", "chip": "74HC74", "unit": "B"},
+                {"id": "G1", "chip": "74HC00", "unit": "A"},
+            ],
+            "inputs": [{"name": "CLK", "kind": "clock", "default": 0}, {"name": "RST_N", "kind": "reset_n", "default": 1}],
+            "outputs": [{"name": "OUT", "net": "OUT_NET"}],
+            "nets": [
+                {"name": "CLK", "nodes": ["CLK", "FFA.CLK"]},
+                {"name": "RST_N", "nodes": ["RST_N", "FFA.CLR_N", "FFB.CLR_N"]},
+                {"name": "VCC", "nodes": ["VCC", "FFA.PRE_N", "FFB.PRE_N"]},
+                {"name": "Q0_N", "nodes": ["FFA.Q_N", "FFA.D", "FFB.CLK"]},
+                {"name": "Q1", "nodes": ["FFB.Q", "G1.A", "G1.B"]},
+                {"name": "Q1_N", "nodes": ["FFB.Q_N", "FFB.D"]},
+                {"name": "OUT_NET", "nodes": ["G1.Y"]},
+            ],
+        }
+        self._call(sess_si, "simulate_netlist", netlist=nl_si, cycles=16, reset_cycles=1, assertions=[{"type": "freq_div", "output": "OUT", "divisor": 4}])
+        st_si = app._evaluate_requirement_states(sess_si, nl_si, sess_si["last_sim"])
+        self.assertTrue(any(it["id"].startswith("req_dev:74HC00") and it["state"] == "UNVERIFIED" for it in st_si["items"]), st_si)
+
+    def test_r27v3_exp6_no_false_subtask_split_const_vectors_and_multibranch_recovery(self):
+        exp6_prompt = (
+            "请按「示例六：可控计数型序列信号发生器」的规范设计电路并完成仿真与出图：\n"
+            "使用同步四位二进制计数器 74HC161 与数据选择器搭建可控序列信号发生器："
+            "当控制输入 x=0 时循环输出序列 01100011；当 x=1 时循环输出序列 11001010。"
+        )
+        # 1) Must NOT split controllable operating modes on semicolon into 2 subtasks!
+        self.assertEqual(app._extract_subtasks(exp6_prompt), [])
+        nl6 = TestRound18SimulatorTimingAndLoopGuards._make_lab6_mux_seq_gen()
+
+        # 2) Two separate constant-vector runs (without explicit when_inputs) certify BOTH X=0 and X=1!
+        sess_a = self._new_sess(exp6_prompt)
+        self.assertEqual(app._get_session_subtasks(sess_a), [])
+        r_a0 = self._call(
+            sess_a,
+            "simulate_netlist",
+            netlist=nl6,
+            cycles=8,
+            reset_cycles=1,
+            vectors=[{"x": 0}] * 8,
+            assertions=[{"type": "output_sequence", "output": "Y", "expected": "01100011"}],
+        )
+        self.assertTrue(r_a0["ok"], r_a0)
+        r_a1 = self._call(
+            sess_a,
+            "simulate_netlist",
+            cycles=8,
+            reset_cycles=1,
+            vectors=[{"x": 1}] * 8,
+            assertions=[{"type": "output_sequence", "output": "Y", "expected": "11001010"}],
+        )
+        self.assertTrue(r_a1["ok"], r_a1)
+        st_a = app._evaluate_requirement_states(sess_a, nl6, sess_a["last_sim"])
+        self.assertEqual(st_a["unverified"], [], st_a)
+        self.assertTrue(self._call(sess_a, "render_schematic")["ok"])
+        g_a = app._evaluate_delivery_gate(sess_a, nl6, sess_a["last_sim"], mode="final")
+        self.assertTrue(g_a["delivery_complete"], g_a)
+
+        # 3) Mixed single-mode call gives multi-branch hint, and following up with x=1 ONLY clears cleanly!
+        sess_b = self._new_sess(exp6_prompt)
+        r_mix = self._call(
+            sess_b,
+            "simulate_netlist",
+            netlist=nl6,
+            cycles=8,
+            reset_cycles=1,
+            vectors=[{"x": 0}] * 8,
+            assertions=[
+                {"type": "output_sequence", "output": "Y", "expected": "01100011"},
+                {"type": "output_sequence", "output": "Y", "expected": "11001010"},
+            ],
+        )
+        self.assertFalse(r_mix["ok"], r_mix)
+        self.assertIn("多分支提示", str(r_mix.get("hint") or ""), r_mix)
+        r_b1 = self._call(
+            sess_b,
+            "simulate_netlist",
+            cycles=8,
+            reset_cycles=1,
+            vectors=[{"x": 1}] * 8,
+            assertions=[{"type": "output_sequence", "output": "Y", "expected": "11001010"}],
+        )
+        self.assertTrue(r_b1["ok"], r_b1)
+        self.assertEqual(sess_b["session_failed_obligations"], [])
+        self.assertTrue(self._call(sess_b, "render_schematic")["ok"])
+        g_b = app._evaluate_delivery_gate(sess_b, nl6, sess_b["last_sim"], mode="final")
+        self.assertTrue(g_b["delivery_complete"], g_b)
+
+
+class TestRound29RecoveryAndAcceptanceFixes(unittest.TestCase):
+    """R29 P0-1..P0-5 + P1 regression tests replaying s_yi3eiduo and s_5c9wpsqa failure modes."""
+
+    def _new_sess(self, req: str = ""):
+        sid = "ut_r29_" + uuid.uuid4().hex[:8]
+        sess = app._get_session(sid)
+        self.addCleanup(app._delete_session, sid)
+        if req:
+            sess["initial_user_request"] = req
+            app._sync_task_checklist(sess, req)
+        return sess
+
+    def _make_exp6_netlist(self, *, en_net: str = "GND") -> dict:
+        return {
+            "title": "可控计数型序列信号发生器",
+            "components": [
+                {"id": "U1", "chip": "74HC161", "unit": "A"},
+                {"id": "U2", "chip": "74HC151", "unit": "A"},
+                {"id": "U3A", "chip": "74HC04", "unit": "A"},
+            ],
+            "inputs": [
+                {"name": "CLK", "kind": "clock", "default": 0},
+                {"name": "x", "kind": "signal", "default": 0},
+            ],
+            "outputs": [{"name": "Y", "net": "Y"}],
+            "nets": [
+                {"name": "CLK", "nodes": ["CLK", "U1.CLK"]},
+                {"name": "VCC", "nodes": ["VCC", "U1.CLR_N", "U1.LD_N", "U1.ENP", "U1.ENT", "U2.I1", "U2.I6"] + (["U2.E_N"] if en_net == "VCC" else [])},
+                {"name": "GND", "nodes": ["GND", "U1.D0", "U1.D1", "U1.D2", "U1.D3", "U2.I3", "U2.I5"] + (["U2.E_N"] if en_net == "GND" else [])},
+                {"name": "x", "nodes": ["x", "U2.I0", "U2.I4", "U3A.A"]},
+                {"name": "NOTX", "nodes": ["U3A.Y", "U2.I2", "U2.I7"]},
+                {"name": "Q0", "nodes": ["U1.Q0", "U2.S0"]},
+                {"name": "Q1", "nodes": ["U1.Q1", "U2.S1"]},
+                {"name": "Q2", "nodes": ["U1.Q2", "U2.S2"]},
+                {"name": "Y", "nodes": ["U2.Y"]},
+            ],
+        }
+
+    def test_p0_4_and_p1_static_disable_semantic_warnings(self):
+        # 1) 74HC151 with E_N=VCC and Y driving output -> MUX_DISABLED semantic warning (not ERC error!)
+        nl_dis = self._make_exp6_netlist(en_net="VCC")
+        erc_dis = simulator.check_erc(nl_dis)
+        self.assertTrue(erc_dis["ok"], erc_dis)
+        sem_dis = app._extract_semantic_warnings(erc_dis)
+        self.assertTrue(any("74HC151" in w and "E_N" in w for w in sem_dis), sem_dis)
+
+        # 2) Unused idle 74HC151 (outputs unconnected, no fanout) -> MUST NOT spam semantic warning!
+        nl_idle = {
+            "title": "Idle MUX",
+            "components": [{"id": "U2", "chip": "74HC151", "unit": "A"}],
+            "inputs": [],
+            "outputs": [],
+            "nets": [
+                {"name": "VCC", "nodes": ["VCC", "U2.E_N"]},
+                {"name": "GND", "nodes": ["GND", "U2.S0", "U2.S1", "U2.S2", "U2.I0", "U2.I1", "U2.I2", "U2.I3", "U2.I4", "U2.I5", "U2.I6", "U2.I7"]},
+            ],
+        }
+        sem_idle = app._extract_semantic_warnings(simulator.check_erc(nl_idle))
+        self.assertFalse(any("74HC151" in w for w in sem_idle), sem_idle)
+
+        # 3) 74HC138 disabled + 74HC194 hold locked + 74HC374 OE_N=VCC (all with active output)
+        nl_misc = {
+            "title": "Static disable suite",
+            "components": [
+                {"id": "U1", "chip": "74HC138", "unit": "A"},
+                {"id": "U2", "chip": "74HC194", "unit": "A"},
+                {"id": "U3", "chip": "74HC374", "unit": "A"},
+            ],
+            "inputs": [{"name": "CLK", "kind": "clock", "default": 0}],
+            "outputs": [
+                {"name": "D0", "net": "D0"},
+                {"name": "S0", "net": "S0"},
+                {"name": "R0", "net": "R0"},
+            ],
+            "nets": [
+                {"name": "CLK", "nodes": ["CLK", "U2.CLK", "U3.CLK"]},
+                {"name": "VCC", "nodes": ["VCC", "U2.CLR_N", "U3.OE_N"]},
+                {"name": "GND", "nodes": ["GND", "U1.G1", "U1.G2A_N", "U1.G2B_N", "U1.A", "U1.B", "U1.C",
+                                          "U2.S0", "U2.S1", "U2.SR", "U2.SL", "U2.D0", "U2.D1", "U2.D2", "U2.D3",
+                                          "U3.D0", "U3.D1", "U3.D2", "U3.D3", "U3.D4", "U3.D5", "U3.D6", "U3.D7"]},
+                {"name": "D0", "nodes": ["U1.Y0_N"]},
+                {"name": "S0", "nodes": ["U2.Q0"]},
+                {"name": "R0", "nodes": ["U3.Q0"]},
+            ],
+        }
+        sem_misc = app._extract_semantic_warnings(simulator.check_erc(nl_misc))
+        self.assertTrue(any("74HC138" in w for w in sem_misc), sem_misc)
+        self.assertTrue(any("74HC194" in w and "保持" in w for w in sem_misc), sem_misc)
+        self.assertTrue(any("74HC374" in w and "高阻态" in w for w in sem_misc), sem_misc)
+
+    def test_p0_2_and_p0_3_acceptance_config_guard_and_broken_circuit_rejection(self):
+        req6 = "请按「示例六：可控计数型序列信号发生器」的规范设计电路并完成仿真与出图：\n使用同步四位二进制计数器 74HC161 与数据选择器搭建可控序列信号发生器：当控制输入 x=0 时循环输出序列 01100011；当 x=1 时循环输出序列 11001010。"
+        # 1) Malformed non-list assertions (replaying s_5c9wpsqa R25) -> rejected immediately!
+        sess_bad = self._new_sess(req6)
+        nl_ok = self._make_exp6_netlist(en_net="GND")
+        r_str, _, _ = app._execute_tool("simulate_netlist", {"netlist": nl_ok, "cycles": 8, "assertions": "[{'type':'output_sequence'"}, sess_bad)
+        self.assertFalse(r_str["ok"])
+        self.assertEqual(r_str["code"], "ASSERTION_BINDING_ERROR")
+        self.assertEqual(sess_bad["session_failed_obligations"], [])
+
+        # 2) Good circuit + unconditional [01100011, 11001010] on x=0 -> verifies 01100011, does NOT lock bogus 11001010 obligation, returns structured retry!
+        sess_ok = self._new_sess(req6)
+        r_mix, _, _ = app._execute_tool(
+            "simulate_netlist",
+            {
+                "netlist": nl_ok,
+                "cycles": 8,
+                "reset_cycles": 0,
+                "vector_layout": "run_only",
+                "vectors": [{"x": 0}] * 8,
+                "assertions": [
+                    {"type": "output_sequence", "output": "Y", "expected": "01100011"},
+                    {"type": "output_sequence", "output": "Y", "expected": "11001010"},
+                ],
+            },
+            sess_ok,
+        )
+        self.assertFalse(r_mix["ok"])
+        self.assertEqual(r_mix["code"], "ACCEPTANCE_CONFIG_ERROR")
+        self.assertEqual(sess_ok["session_failed_obligations"], [])
+        self.assertTrue(r_mix.get("missing_conditions"))
+        self.assertIn("combined_run", r_mix.get("suggested_retry") or {})
+        self.assertIn("separate_runs", r_mix.get("suggested_retry") or {})
+        self.assertIn("多分支提示", r_mix.get("hint") or "")
+        # P1-1: Directly execute suggested_retry["combined_run"] against simulate_netlist -> MUST reach SPEC_PASS!
+        comb_retry = (r_mix.get("suggested_retry") or {}).get("combined_run") or {}
+        self.assertIsInstance(comb_retry.get("vectors"), list)
+        self.assertEqual(len(comb_retry["vectors"]), 16)
+        r_comb, _, _ = app._execute_tool("simulate_netlist", comb_retry, sess_ok)
+        self.assertTrue(r_comb["ok"], r_comb)
+        self.assertEqual(r_comb["validation_status"], "SPEC_PASS")
+
+        # 3) Broken circuit (U2.E_N=VCC, replaying s_yi3eiduo!) -> MUST STILL fail 01100011 genuinely AND surface static semantic warning in hint!
+        sess_brk = self._new_sess(req6)
+        nl_brk = self._make_exp6_netlist(en_net="VCC")
+        r_brk, _, _ = app._execute_tool(
+            "simulate_netlist",
+            {
+                "netlist": nl_brk,
+                "cycles": 8,
+                "reset_cycles": 0,
+                "vector_layout": "run_only",
+                "vectors": [{"x": 0}] * 8,
+                "assertions": [
+                    {"type": "output_sequence", "output": "Y", "expected": "01100011"},
+                    {"type": "output_sequence", "output": "Y", "expected": "11001010"},
+                ],
+            },
+            sess_brk,
+        )
+        self.assertFalse(r_brk["ok"])
+        self.assertIn("静态语义告警", r_brk.get("hint") or "")
+        self.assertIn("E_N", r_brk.get("hint") or "")
+        # Only the genuinely executed branch (01100011) is recorded as a failed obligation; 11001010 (0 ticks) is NOT!
+        self.assertEqual(len(sess_brk["session_failed_obligations"]), 1)
+        self.assertEqual(sess_brk["session_failed_obligations"][0]["assertion"]["expected"], "01100011")
+
+        # 4) Astra P0-1 & P0-2 adversarial counterexamples:
+        # 4a) Foil assertion on broken constant-0 circuit (no task_requirements) MUST NOT erase real FAIL or failed_keys!
+        nl_zero = {
+            "title": "ConstZero",
+            "components": [{"id": "U1A", "chip": "74HC04", "unit": "A"}],
+            "inputs": [{"name": "CLK", "kind": "clock", "default": 0}],
+            "outputs": [{"name": "Y", "net": "Y"}],
+            "nets": [{"name": "VCC", "nodes": ["VCC", "U1A.A"]}, {"name": "Y", "nodes": ["U1A.Y"]}],
+        }
+        sess_p01 = self._new_sess()
+        r_p01, _, _ = app._execute_tool(
+            "simulate_netlist",
+            {
+                "netlist": nl_zero,
+                "mode": "seq",
+                "cycles": 4,
+                "reset_cycles": 0,
+                "assertions": [
+                    {"type": "output_sequence", "output": "Y", "expected": "1010"},
+                    {"type": "output_sequence", "output": "Y", "expected": "0000"},
+                ],
+            },
+            sess_p01,
+        )
+        self.assertFalse(r_p01["ok"], r_p01)
+        self.assertTrue(sess_p01["failed_spec_keys"], f"Foil assertion MUST NOT clear failed_spec_keys! r={r_p01}")
+        self.assertEqual(len(sess_p01["session_failed_obligations"]), 1)
+        self.assertEqual(sess_p01["session_failed_obligations"][0]["assertion"]["expected"], "1010")
+        # Follow-up without assertions MUST stay blocked (no bypass)!
+        r_p01_byp, _, _ = app._execute_tool("simulate_netlist", {"mode": "seq", "cycles": 4, "reset_cycles": 0}, sess_p01)
+        self.assertFalse(r_p01_byp["ok"])
+        self.assertEqual(r_p01_byp["code"], "SPEC_VALIDATION_FAILED")
+
+        # 4b) Astra P0-2: Trusted requirement X=0->1010, X=1->0000; broken constant-0 circuit run on X=0
+        #     with BOTH [1010, 0000] MUST preserve genuine FAIL on executed branch 1010 even though 0000 passed!
+        req_p02 = "设计电路：当 X=0 时循环输出序列 1010；当 X=1 时循环输出序列 0000。"
+        nl_zero_x = {
+            "title": "ConstZeroX",
+            "components": [{"id": "U1A", "chip": "74HC04", "unit": "A"}],
+            "inputs": [{"name": "CLK", "kind": "clock", "default": 0}, {"name": "X", "kind": "signal", "default": 0}],
+            "outputs": [{"name": "Y", "net": "Y"}],
+            "nets": [{"name": "VCC", "nodes": ["VCC", "U1A.A"]}, {"name": "Y", "nodes": ["U1A.Y"]}, {"name": "X", "nodes": ["X"]}],
+        }
+        sess_p02 = self._new_sess(req_p02)
+        r_p02, _, _ = app._execute_tool(
+            "simulate_netlist",
+            {
+                "netlist": nl_zero_x,
+                "mode": "seq",
+                "cycles": 4,
+                "reset_cycles": 0,
+                "vectors": [{"X": 0}] * 4,
+                "assertions": [
+                    {"type": "output_sequence", "output": "Y", "expected": "1010"},
+                    {"type": "output_sequence", "output": "Y", "expected": "0000"},
+                ],
+            },
+            sess_p02,
+        )
+        self.assertFalse(r_p02["ok"], r_p02)
+        self.assertTrue(sess_p02["failed_spec_keys"], r_p02)
+        self.assertEqual(len(sess_p02["session_failed_obligations"]), 1)
+        self.assertEqual(sess_p02["session_failed_obligations"][0]["assertion"]["expected"], "1010")
+
+        # 4c) Astra P0-3: Same unmodified Y=X circuit fails Y=1111 under X=0; flipping X=1 MUST NOT clear obligation!
+        nl_yx = {
+            "title": "PassX",
+            "components": [{"id": "U1A", "chip": "74HC04", "unit": "A"}, {"id": "U1B", "chip": "74HC04", "unit": "B"}],
+            "inputs": [{"name": "CLK", "kind": "clock", "default": 0}, {"name": "X", "kind": "signal", "default": 0}],
+            "outputs": [{"name": "Y", "net": "Y"}],
+            "nets": [{"name": "X", "nodes": ["X", "U1A.A"]}, {"name": "NX", "nodes": ["U1A.Y", "U1B.A"]}, {"name": "Y", "nodes": ["U1B.Y"]}],
+        }
+        sess_p03 = self._new_sess()
+        r_p03_f, _, _ = app._execute_tool(
+            "simulate_netlist",
+            {"netlist": nl_yx, "mode": "seq", "cycles": 4, "reset_cycles": 0, "vectors": [{"X": 0}] * 4,
+             "assertions": [{"type": "output_sequence", "output": "Y", "expected": "1111"}]},
+            sess_p03,
+        )
+        self.assertFalse(r_p03_f["ok"], r_p03_f)
+        self.assertEqual(sess_p03["session_failed_obligations"][0].get("failed_run_inputs"), {"X": 0})
+        r_p03_flip, _, _ = app._execute_tool(
+            "simulate_netlist",
+            {"mode": "seq", "cycles": 4, "reset_cycles": 0, "vectors": [{"X": 1}] * 4,
+             "assertions": [{"type": "output_sequence", "output": "Y", "expected": "1111"}]},
+            sess_p03,
+        )
+        self.assertFalse(r_p03_flip["ok"], "Flipping X=0->X=1 on same unmodified circuit MUST NOT clear failed obligation!")
+        self.assertEqual(len(sess_p03["session_failed_obligations"]), 1)
+
+        # 4d) Astra P2: Malformed vector elements (e.g. [1]) rejected with INVALID_PARAM_TYPE
+        r_badv, _, _ = app._execute_tool("simulate_netlist", {"netlist": nl_ok, "cycles": 4, "vectors": [1, 2]}, sess_p03)
+        self.assertFalse(r_badv["ok"])
+        self.assertEqual(r_badv["code"], "INVALID_PARAM_TYPE")
+
+        # 5) Astra v2 residual P0-A, P0-B, P0-C & P1-A adversarial counterexamples:
+        # 5a) P0-A: Superset sequence 10110111 containing required 0110 MUST NOT be downgraded by Rule 1!
+        req_p0a = "设计电路：当 X=1 时循环输出序列 0110。"
+        sess_p0a = self._new_sess(req_p0a)
+        r_p0a, _, _ = app._execute_tool(
+            "simulate_netlist",
+            {"netlist": nl_zero_x, "mode": "seq", "cycles": 8, "reset_cycles": 0, "vectors": [{"X": 0}] * 8,
+             "assertions": [{"type": "output_sequence", "output": "Y", "expected": "10110111"}]},
+            sess_p0a,
+        )
+        self.assertFalse(r_p0a["ok"])
+        self.assertEqual(r_p0a["spec_check"]["results"][0]["status"], "FAIL")
+        self.assertTrue(sess_p0a["failed_spec_keys"])
+        self.assertEqual(len(sess_p0a["session_failed_obligations"]), 1)
+
+        # 5b) P0-B: Unrelated output Z passing 0000 MUST NOT exempt Y=1111 from recording failed_run_inputs!
+        nl_yz = {
+            "title": "DualOutYZ",
+            "components": [
+                {"id": "U1A", "chip": "74HC04", "unit": "A"},
+                {"id": "U1B", "chip": "74HC04", "unit": "B"},
+                {"id": "U1C", "chip": "74HC04", "unit": "C"},
+            ],
+            "inputs": [{"name": "CLK", "kind": "clock", "default": 0}, {"name": "X", "kind": "signal", "default": 0}],
+            "outputs": [{"name": "Y", "net": "Y"}, {"name": "Z", "net": "Z"}],
+            "nets": [
+                {"name": "X", "nodes": ["X", "U1A.A"]},
+                {"name": "NX", "nodes": ["U1A.Y", "U1B.A"]},
+                {"name": "Y", "nodes": ["U1B.Y"]},
+                {"name": "VCC", "nodes": ["VCC", "U1C.A"]},
+                {"name": "Z", "nodes": ["U1C.Y"]},
+            ],
+        }
+        sess_p0b = self._new_sess()
+        sess_p0b["task_requirements"] = {"required_output_sequences": ["0000", "1111"]}
+        r_p0b_1, _, _ = app._execute_tool(
+            "simulate_netlist",
+            {"netlist": nl_yz, "mode": "seq", "cycles": 4, "reset_cycles": 0, "vectors": [{"X": 0}] * 4,
+             "assertions": [
+                 {"type": "output_sequence", "output": "Z", "expected": "0000"},
+                 {"type": "output_sequence", "output": "Y", "expected": "1111"},
+             ]},
+            sess_p0b,
+        )
+        self.assertFalse(r_p0b_1["ok"])
+        self.assertEqual(sess_p0b["session_failed_obligations"][0].get("failed_run_inputs"), {"X": 0})
+        r_p0b_2, _, _ = app._execute_tool(
+            "simulate_netlist",
+            {"mode": "seq", "cycles": 4, "reset_cycles": 0, "vectors": [{"X": 1}] * 4,
+             "assertions": [{"type": "output_sequence", "output": "Y", "expected": "1111"}]},
+            sess_p0b,
+        )
+        self.assertFalse(r_p0b_2["ok"], "Passing unrelated Z MUST NOT disable Y stimulus binding!")
+
+        # 5c) P0-C: Varying-stimulus first FAIL (X=0101) followed by constant FAIL (X=0000) MUST add X=0 to failed_run_inputs_list!
+        sess_p0c = self._new_sess()
+        r_c1, _, _ = app._execute_tool(
+            "simulate_netlist",
+            {"netlist": nl_yx, "mode": "seq", "cycles": 4, "reset_cycles": 0,
+             "vectors": [{"X": 0}, {"X": 1}, {"X": 0}, {"X": 1}],
+             "assertions": [{"type": "output_sequence", "output": "Y", "expected": "1111"}]},
+            sess_p0c,
+        )
+        self.assertFalse(r_c1["ok"])
+        self.assertNotIn("failed_run_inputs", sess_p0c["session_failed_obligations"][0])
+        r_c2, _, _ = app._execute_tool(
+            "simulate_netlist",
+            {"mode": "seq", "cycles": 4, "reset_cycles": 0, "vectors": [{"X": 0}] * 4,
+             "assertions": [{"type": "output_sequence", "output": "Y", "expected": "1111"}]},
+            sess_p0c,
+        )
+        self.assertFalse(r_c2["ok"])
+        self.assertIn({"X": 0}, sess_p0c["session_failed_obligations"][0].get("failed_run_inputs_list") or [])
+        r_c3, _, _ = app._execute_tool(
+            "simulate_netlist",
+            {"mode": "seq", "cycles": 4, "reset_cycles": 0, "vectors": [{"X": 1}] * 4,
+             "assertions": [{"type": "output_sequence", "output": "Y", "expected": "1111"}]},
+            sess_p0c,
+        )
+        self.assertFalse(r_c3["ok"], "Repeat FAIL constant stimulus MUST block X=1 flip on unmodified circuit!")
+        # P0-C mixed-stimulus bypass: X=11110 (4 ticks X=1 match 1111 + 1 stray trailing X=0) MUST STILL STAY BLOCKED!
+        r_c4, _, _ = app._execute_tool(
+            "simulate_netlist",
+            {"mode": "seq", "cycles": 5, "reset_cycles": 0,
+             "vectors": [{"X": 1}, {"X": 1}, {"X": 1}, {"X": 1}, {"X": 0}],
+             "assertions": [{"type": "output_sequence", "output": "Y", "expected": "1111"}]},
+            sess_p0c,
+        )
+        self.assertFalse(r_c4["ok"], "Trailing stray X=0 tick outside matched window MUST NOT clear failed X=0 obligation!")
+        self.assertEqual(len(sess_p0c["session_failed_obligations"]), 1)
+
+        # 5d) P1-A: Multi-output netlist with unbound requirement clause MUST NOT graft unbound clause onto Y!
+        sess_p1a = self._new_sess()
+        sess_p1a["task_requirements"] = {
+            "extracted_requirements": [
+                {"kind": "output_sequence", "params": {"output": "Y", "expected": "1010", "when_inputs": {"X": 1}}},
+                {"kind": "output_sequence", "params": {"expected": "0101", "when_inputs": {"X": 0}}},  # unbound output!
+            ]
+        }
+        r_p1a, _, _ = app._execute_tool(
+            "simulate_netlist",
+            {"netlist": nl_yz, "mode": "seq", "cycles": 4, "reset_cycles": 0, "vectors": [{"X": 0}] * 4,
+             "assertions": [{"type": "output_sequence", "output": "Y", "expected": "1010"}]},
+            sess_p1a,
+        )
+        self.assertFalse(r_p1a["ok"])
+        comb_a = ((r_p1a.get("suggested_retry") or {}).get("combined_run") or {}).get("assertions") or []
+        self.assertEqual([a["expected"] for a in comb_a], ["1010"], comb_a)
+
+    def test_p0_1_and_p0_5_failed_sim_streak_initial_high_and_extended_window(self):
+        mk_sse = TestRound12RuntimeControls._make_sse_response
+        sess = self._new_sess()
+        nl_brk = self._make_exp6_netlist(en_net="VCC")
+        app._execute_tool("patch_netlist", {
+            "add_components": nl_brk["components"], "add_inputs": nl_brk["inputs"],
+            "add_outputs": nl_brk["outputs"], "connect": nl_brk["nets"], "auto_sim": False,
+        }, sess)
+        # 3 consecutive non-duplicate failed simulate_netlist calls under EMPTY (different cycles 8/9/10)
+        # MUST NOT reset actionable_empty_think_streak as 'fresh readonly'!
+        # Round 3 wakes up with high (step 1) and ONLY calls get_netlist_state -> window extends to cover R4 & R5!
+        replies = [
+            mk_sse(reasoning="", reasoning_tokens=1, tool_calls=[{"index": 0, "id": f"s{i}", "function": {"name": "simulate_netlist", "arguments": json.dumps({"cycles": 8 + i, "reset_cycles": 0, "assertions": [{"type": "output_sequence", "output": "Y", "expected": "01100011"}]})}}])
+            for i in range(3)
+        ] + [
+            mk_sse(reasoning="检查网表确认 U2.E_N 接到了 VCC。", reasoning_tokens=45, tool_calls=[{"index": 0, "id": "gn1", "function": {"name": "get_netlist_state", "arguments": '{"include_nets":true}'}}]),
+            mk_sse(reasoning="把 U2.E_N 移回 GND。", reasoning_tokens=40, tool_calls=[{"index": 0, "id": "fx1", "function": {"name": "patch_netlist", "arguments": json.dumps({"move_pins": [{"pin": "U2.E_N", "from": "VCC", "to": "GND"}], "auto_sim": False})}}]),
+            mk_sse(reasoning="重跑仿真验收。", reasoning_tokens=35, tool_calls=[{"index": 0, "id": "ok1", "function": {"name": "simulate_netlist", "arguments": json.dumps({"cycles": 10, "reset_cycles": 0, "vectors": [{"x": 0}] * 10, "assertions": [{"type": "output_sequence", "output": "Y", "expected": "01100011"}]})}}]),
+            mk_sse(reasoning="", reasoning_tokens=1, tool_calls=[{"index": 0, "id": "rd1", "function": {"name": "render_schematic", "arguments": "{}"}}]),
+            mk_sse(content="已修复 U2.E_N 并通过仿真与出图。", reasoning="", reasoning_tokens=1),
+        ]
+        run, _ = TestRound12RuntimeControls._run_worker(self, sess=sess, user_message="继续修电路", replies=replies, reasoning_effort="auto")
+        self.assertEqual(run["status"], "completed", run.get("error"))
+        tel = sess["round_telemetry"]
+        self.assertEqual([t["actionable_empty_think_streak"] for t in tel[:3]], [1, 2, 3], tel[:4])
+        # R3 (inspect) -> R4 (patch) -> R5 (verify SPEC_PASS) all stay high (extended 3-round window), then R6 drops to low!
+        self.assertEqual([tel[i]["api_effort"] for i in (3, 4, 5, 6)], ["high", "high", "high", "low"], tel)
+        self.assertEqual(sess["agent_health"]["empty_think_deep_borrows"], 3)
+
+        # Astra P1-5: Non-zero failure streak is FROZEN (neither incremented nor wiped) by healthy unasserted SIM_COMPLETED!
+        sess_sim_ok = self._new_sess()
+        nl_good = self._make_exp6_netlist(en_net="GND")
+        app._execute_tool("patch_netlist", {
+            "add_components": nl_good["components"], "add_inputs": nl_good["inputs"],
+            "add_outputs": nl_good["outputs"], "connect": nl_good["nets"], "auto_sim": False,
+        }, sess_sim_ok)
+        sim_ok_replies = [
+            mk_sse(reasoning="", reasoning_tokens=1, tool_calls=[{"index": 0, "id": "ef1", "function": {"name": "patch_netlist", "arguments": json.dumps({"connect": [{"net": "Y", "nodes": ["NoSuch.Q"]}]})}}]),
+            mk_sse(reasoning="", reasoning_tokens=1, tool_calls=[{"index": 0, "id": "hs0", "function": {"name": "simulate_netlist", "arguments": json.dumps({"cycles": 8, "reset_cycles": 0})}}]),
+            mk_sse(reasoning="", reasoning_tokens=1, tool_calls=[{"index": 0, "id": "hs1", "function": {"name": "simulate_netlist", "arguments": json.dumps({"cycles": 9, "reset_cycles": 0})}}]),
+            mk_sse(content="基础仿真已完成。", reasoning="", reasoning_tokens=1),
+        ]
+        TestRound12RuntimeControls._run_worker(self, sess=sess_sim_ok, user_message="继续仿真", replies=sim_ok_replies, reasoning_effort="auto")
+        tel_hs = sess_sim_ok["round_telemetry"]
+        self.assertEqual([t["actionable_empty_think_streak"] for t in tel_hs[:3]], [1, 1, 1], tel_hs)
+        self.assertEqual(sess_sim_ok["agent_health"]["empty_think_deep_borrows"], 0)
+
+        # Initial design high triggers on genuine build task on fresh board (rev=0), NOT on casual chat "你好",
+        # and persists across empty-board turns (P1-6)
+        sess_b = self._new_sess()
+        b_replies = [
+            mk_sse(reasoning="先查芯片引脚。", reasoning_tokens=30, tool_calls=[{"index": 0, "id": "lk", "function": {"name": "lookup_chip", "arguments": '{"queries":["74HC161"]}'}}]),
+            mk_sse(reasoning="搭建主体网表。", reasoning_tokens=50, tool_calls=[{"index": 0, "id": "p1", "function": {"name": "patch_netlist", "arguments": json.dumps({"title": "T", "add_components": [{"id": "U1", "chip": "74HC161"}], "auto_sim": False})}}]),
+            mk_sse(content="已放好 U1。", reasoning="", reasoning_tokens=1),
+        ]
+        TestRound12RuntimeControls._run_worker(self, sess=sess_b, user_message="设计一个可控序列信号发生器", replies=b_replies, reasoning_effort="auto")
+        tel_b = sess_b["round_telemetry"]
+        self.assertEqual([tel_b[0]["api_effort"], tel_b[1]["api_effort"], tel_b[2]["api_effort"]], ["high", "high", "low"], tel_b)
+        self.assertTrue(tel_b[0]["initial_design_high"])
+        self.assertTrue(tel_b[1]["initial_design_high"])
+        self.assertFalse(tel_b[2]["initial_design_high"])
+        self.assertEqual(sess_b["agent_health"]["empty_think_deep_borrows"], 0)
+
+        # P1-B: Steer BUILD -> QA/ANALYZE_ONLY cancels initial_design_high on the next round!
+        sess_stq = self._new_sess()
+        stq_replies = [
+            mk_sse(reasoning="先查74HC161。", reasoning_tokens=20, tool_calls=[{"index": 0, "id": "lkq", "function": {"name": "lookup_chip", "arguments": '{"queries":["74HC161"]}'}}]),
+            mk_sse(content="好的，已停止搭建，以下是 74HC161 原理说明。", reasoning="", reasoning_tokens=1),
+        ]
+        orig_exec = app._execute_tool
+        def _exec_with_steer(name, args, s_obj, *a, **kw):
+            res = orig_exec(name, args, s_obj, *a, **kw)
+            if name == "lookup_chip" and s_obj is sess_stq:
+                rid = s_obj.get("active_run_id")
+                r_obj = app._RUNS.get(rid) if rid else None
+                if r_obj is not None:
+                    with r_obj["state_lock"]:
+                        r_obj["steer_queue"].append({"message": "停止设计，只解释74HC161原理", "attachments": [], "client_msg_id": "st1"})
+            return res
+        with patch.object(app, "_execute_tool", side_effect=_exec_with_steer):
+            run_stq, _ = TestRound12RuntimeControls._run_worker(self, sess=sess_stq, user_message="设计一个可控序列信号发生器", replies=stq_replies, reasoning_effort="auto")
+        self.assertEqual(run_stq["status"], "completed", run_stq.get("error"))
+        tel_stq = sess_stq["round_telemetry"]
+        self.assertEqual(tel_stq[0]["api_effort"], "high")
+        self.assertTrue(tel_stq[0]["initial_design_high"])
+        self.assertEqual(tel_stq[1]["api_effort"], "low")
+        self.assertFalse(tel_stq[1]["initial_design_high"])
+
+
+class TestSvgRoutingSwitchAndFactCardUI(unittest.TestCase):
+    """Regression checks for single-vc zero-dangling SVG routing, SW symbol/placement, and fact card styling."""
+
+    @staticmethod
+    def _find_dangling_endpoints(netlist: dict) -> list[tuple[str, tuple[float, float]]]:
+        nodes, signal_nets, power_pins, _bom = svg_renderer._build_scene(netlist)
+        cols = svg_renderer._assign_columns_and_rows(nodes, signal_nets)
+        segs, _juncs, _labels, *_ = svg_renderer._route_schematic(
+            cols, nodes, signal_nets, power_pins, svg_renderer._THEMES["light"]
+        )
+        pin_pts = {
+            (round(p.world_x, 1), round(p.world_y, 1))
+            for n in nodes.values()
+            for p in n.pins.values()
+        }
+        by_net: dict[str, list] = {}
+        for s in segs:
+            by_net.setdefault(s.net, []).append(s)
+        dangling: list[tuple[str, tuple[float, float]]] = []
+        for net, nsegs in by_net.items():
+            for i, s in enumerate(nsegs):
+                for ex, ey in ((s.x1, s.y1), (s.x2, s.y2)):
+                    ep = (round(ex, 1), round(ey, 1))
+                    if ep in pin_pts:
+                        continue
+                    touched = False
+                    for j, o in enumerate(nsegs):
+                        if i == j:
+                            continue
+                        if o.is_horiz and abs(o.y1 - ey) < 0.6 and o.x1 - 0.6 <= ex <= o.x2 + 0.6:
+                            touched = True
+                            break
+                        if o.is_vert and abs(o.x1 - ex) < 0.6 and o.y1 - 0.6 <= ey <= o.y2 + 0.6:
+                            touched = True
+                            break
+                    if not touched:
+                        dangling.append((net, ep))
+        return dangling
+
+    def test_single_vc_bottom_and_clock_nets_have_no_dangling_tails_or_overlap(self):
+        exp6_nl = {
+            "title": "可控计数型序列信号发生器",
+            "components": [
+                {"id": "U1", "chip": "74HC161", "unit": "A", "label": "CNT", "value": ""},
+                {"id": "U2", "chip": "74HC151", "unit": "A", "label": "SEL_X0", "value": ""},
+                {"id": "U3", "chip": "74HC151", "unit": "A", "label": "SEL_X1", "value": ""},
+                {"id": "U4A", "chip": "74HC125", "unit": "A", "label": "BUF_X0", "value": ""},
+                {"id": "U5A", "chip": "74HC126", "unit": "A", "label": "BUF_X1", "value": ""},
+            ],
+            "inputs": [
+                {"name": "CLK", "kind": "clock", "default": 0},
+                {"name": "X", "kind": "signal", "default": 0},
+            ],
+            "outputs": [{"name": "Y", "net": "Y"}],
+            "nets": [
+                {"name": "CLK", "nodes": ["U1.CLK", "CLK"]},
+                {"name": "X", "nodes": ["U4A.OE_N", "U5A.OE", "X"]},
+                {"name": "VCC", "nodes": ["VCC", "U1.CLR_N", "U1.LD_N", "U1.ENP", "U1.ENT", "U2.I1", "U2.I2", "U2.I6", "U2.I7", "U3.I0", "U3.I1", "U3.I4", "U3.I6"]},
+                {"name": "GND", "nodes": ["GND", "U1.D0", "U1.D1", "U1.D2", "U1.D3", "U2.E_N", "U3.E_N", "U2.I0", "U2.I3", "U2.I4", "U2.I5", "U3.I2", "U3.I3", "U3.I5", "U3.I7"]},
+                {"name": "SEL0", "nodes": ["U1.Q0", "U2.S0", "U3.S0"]},
+                {"name": "SEL1", "nodes": ["U1.Q1", "U2.S1", "U3.S1"]},
+                {"name": "SEL2", "nodes": ["U1.Q2", "U2.S2", "U3.S2"]},
+                {"name": "MID_X0", "nodes": ["U2.Y", "U4A.A"]},
+                {"name": "MID_X1", "nodes": ["U3.Y", "U5A.A"]},
+                {"name": "Y", "nodes": ["U4A.Y", "U5A.Y"]},
+            ],
+        }
+        self.assertEqual(self._find_dangling_endpoints(exp6_nl), [])
+        svg = svg_renderer.render_schematic_svg(exp6_nl, erc_result={"ok": True, "errors": [], "warnings": []}, theme="light")
+        self.assertEqual(svg_renderer.audit_svg_text_overlaps(svg), [])
+        # Verify VCC & GND left mini-buses on U2 do not share identical X coordinate
+        vcc_col = svg_renderer._THEMES["light"]["vcc"]
+        gnd_col = svg_renderer._THEMES["light"]["gnd"]
+        self.assertIn(f'stroke="{vcc_col}"', svg)
+        self.assertIn(f'stroke="{gnd_col}"', svg)
+
+    def test_switch_placed_on_input_side_with_connected_spdt_symbol_and_no_bogus_gate_power_pins(self):
+        rs_nl = {
+            "title": "RS触发器开关消抖",
+            "components": [
+                {"id": "U1A", "chip": "74HC00", "unit": "A", "label": "SET_NAND", "value": ""},
+                {"id": "U1B", "chip": "74HC00", "unit": "B", "label": "RESET_NAND", "value": ""},
+                {"id": "SW1", "chip": "SW", "unit": "A", "label": "S", "value": ""},
+                {"id": "SW2", "chip": "SW", "unit": "A", "label": "R", "value": ""},
+            ],
+            "inputs": [
+                {"name": "S_N", "kind": "signal", "default": 1},
+                {"name": "R_N", "kind": "signal", "default": 1},
+            ],
+            "outputs": [{"name": "Q", "net": "Q"}, {"name": "Q_N", "net": "Q_N"}],
+            "nets": [
+                {"name": "Q", "nodes": ["U1A.Y", "U1B.B"]},
+                {"name": "Q_N", "nodes": ["U1B.Y", "U1A.B"]},
+                {"name": "S_N", "nodes": ["S_N", "U1A.A", "SW1.OUT"]},
+                {"name": "R_N", "nodes": ["R_N", "U1B.A", "SW2.OUT"]},
+                {"name": "VCC", "nodes": ["VCC", "U1A.VCC", "U1B.VCC"]},
+                {"name": "GND", "nodes": ["GND", "U1A.GND", "U1B.GND"]},
+            ],
+        }
+        nodes, signal_nets, _power_pins, _bom = svg_renderer._build_scene(rs_nl)
+        cols = svg_renderer._assign_columns_and_rows(nodes, signal_nets)
+        self.assertLess(nodes["SW1"].col, nodes["U1A"].col)
+        self.assertLess(nodes["SW2"].col, nodes["U1B"].col)
+        # Explicit package power pins U1A.VCC / U1A.GND must not be synthesized as extra gate signal pins
+        self.assertNotIn("VCC", nodes["U1A"].pins)
+        self.assertNotIn("GND", nodes["U1A"].pins)
+        self.assertEqual(self._find_dangling_endpoints(rs_nl), [])
+        svg = svg_renderer.render_schematic_svg(rs_nl, erc_result={"ok": True, "errors": [], "warnings": []}, theme="light")
+        self.assertEqual(svg_renderer.audit_svg_text_overlaps(svg), [])
+        self.assertIn("SW1(S)", svg)
+        self.assertIn("SW2(R)", svg)
+
+    def test_frontend_fact_card_styles_and_css_integrity(self):
+        html_path = Path(__file__).resolve().parent.parent / "web" / "index.html"
+        html_txt = html_path.read_text(encoding="utf-8")
+        self.assertIn("function _renderFactCardHtml(", html_txt)
+        self.assertIn("【系统自动核验事实卡", html_txt)
+        for cls in (".fact-card", ".fact-card.is-pass", ".fact-card.is-warn", ".fact-card.is-fail", ".fact-card-head", ".fact-card-key"):
+            self.assertIn(cls, html_txt)
+        style_m = re.search(r"<style>([\s\S]*?)</style>", html_txt)
+        self.assertIsNotNone(style_m)
+        css = style_m.group(1)
+        self.assertEqual(css.count("{"), css.count("}"), "Unbalanced braces in <style>")
+        defined_vars = set(re.findall(r"(--[a-zA-Z0-9_-]+)\s*:", css))
+        used_vars = set(re.findall(r"var\(\s*(--[a-zA-Z0-9_-]+)", css))
+        self.assertEqual(sorted(used_vars - defined_vars), [], "Undefined CSS custom properties found")
 
 
 if __name__ == "__main__":

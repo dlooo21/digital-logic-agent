@@ -7,6 +7,7 @@ from typing import Any
 
 import chips
 import comb_synth
+import logic_verifier
 import simulator
 
 
@@ -340,14 +341,182 @@ class CounterCheck:
                 "hold_checked": bool(self.enable), "reset_checked": bool(self.reset), "carry_checked": bool(self.carry)}
 
 
+def _divider_phases(period, high):
+    """Map a rectangular waveform on a half-cycle grid to registered intervals.
+
+    The rising-edge DFF decodes the old count; the falling-edge DFF sees
+    the incremented count. The clock is never gated with a state decode.
+    """
+    modulus = period if period % 2 else period // 2
+    invert = (period % 2 and high % 2) or high == 1
+    width = period - high if invert else high
+    active = range(width // 2)
+    if period % 2:
+        # Two pulses per lap, staggered by exactly one odd half-cycle period.
+        offset = (period + 1) // 2
+        falling = range(offset, offset + len(active))
+    elif width % 2:
+        # Extend the positive-edge pulse by a half-cycle using an overlapping copy.
+        falling = range(1, 1 + len(active))
+    else:
+        falling = range(0)
+    return modulus, list(active), list(falling), bool(invert)
+
+
+def _divider(wire, draft, args, inventory, apply_patch):
+    """Synthesize a physical, resettable single-stage divider; never certify the session."""
+    extra = set(args) - {"kind", "id", "chip", "divisor", "duty_cycle", "output", "clk_net",
+                         "reset_n_net", "label", "base_rev", "apply", "validate", "auto_sim"}
+    if extra:
+        raise ModuleError("frequency_divider 不接受这些参数：" + ", ".join(sorted(extra)))
+    if args.get("chip", "74HC161") != "74HC161":
+        raise ModuleError("frequency_divider 使用 74HC161 同步装载计数器")
+    plan = logic_verifier.analyze_timing_plan(args.get("divisor"), duty_cycle=args.get("duty_cycle"))
+    if not plan["ok"]:
+        raise ModuleError(plan["error"])
+    period = plan["half_cycles_per_period"]
+    if plan["recommended_state_modulus"] > 16:
+        raise ModuleError("所需模数超过单片 74HC161 的 16 个状态，请改用多级计数和译码", "STAGE_LIMIT")
+    if plan["exact_half_cycle_duty_achievable"] is False:
+        raise ModuleError(plan["subgoals"][-1]["goal"], "DUTY_NOT_REPRESENTABLE")
+    high = plan.get("high_half_cycles_per_period", period // 2)
+    modulus, rise, fall, invert = _divider_phases(period, high)
+
+    def port_name(key, default):
+        net = _name(args.get(key, default))
+        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", net) or chips.normalize_power_name(net):
+            raise ModuleError(f"{key} 需要独立的非电源信号名")
+        return net
+
+    existing = wire.cn.netlist["inputs"]
+    clocks = [p["name"] for p in existing if p["kind"] == "clock"]
+    resets = [p["name"] for p in existing if p["kind"] == "reset_n"]
+    clock = port_name("clk_net", clocks[0] if clocks else "CLK")
+    reset = port_name("reset_n_net", resets[0] if len(resets) == 1 else "RST_N")
+    output = port_name("output", "OUT")
+    if len({clock, reset, output}) != 3 or (clocks and clocks != [clock]):
+        raise ModuleError("分频器需要独立的时钟、低有效复位和输出，且整板只能有一个主时钟")
+    ports = {p["name"] for p in wire.cn.netlist["outputs"]}
+    for name, kind, default in ((clock, "clock", 0), (reset, "reset_n", 1)):
+        if name in wire.cn.inputs:
+            if wire.cn.inputs[name]["kind"] != kind or name in ports:
+                raise ModuleError(f"{name} 必须是 {kind} 输入")
+        else:
+            if name in wire.cn.net_nodes or name in ports:
+                raise ModuleError(f"已有网络 {name} 不能改为 {kind} 输入")
+            wire.inputs.append({"name": name, "kind": kind, "default": default})
+        wire.reserved.add(name)
+    if output in ports or output in wire.cn.net_nodes:
+        raise ModuleError(f"输出 {output} 已存在，请换名或先移除旧电路", "OUTPUT_EXISTS")
+    wire.output(output)
+    first_free = next(i for i in range(1, len(wire.ids) + 2) if f"U{i}" not in wire.ids)
+    cid = wire.add(args.get("id", f"U{first_free}"), "74HC161")
+    allocator = comb_synth._GateAllocator(wire.cn.netlist["components"] + wire.components,
+                                         inventory, set(wire.cn.net_nodes))
+
+    def gate(*choices):
+        for chip in choices:
+            unit = allocator.alloc_unit(chip, wire.label)
+            if unit is not None:
+                wire.components.append(unit)
+                return unit["id"], chip
+        raise ModuleError("缺少可用单元：" + " / ".join(choices), "INSUFFICIENT_INVENTORY")
+
+    def inverter(src, dst):
+        inv, ic = gate("74HC04", "74HC00", "74HC86")
+        wire.connect(src, inv + ".A")
+        if ic != "74HC04":
+            wire.connect(src if ic == "74HC00" else "VCC", inv + ".B")
+        wire.connect(dst, inv + ".Y")
+
+    wire.connect(clock, cid + ".CLK")
+    wire.connect(reset, cid + ".CLR_N")
+    wire.connect("VCC", cid + ".ENP", cid + ".ENT")
+    variables, decodes = {}, []
+    for i in range(4):
+        bit = f"Q{i}"
+        variables[bit] = wire.internal(f"{cid}_{bit}")
+        wire.connect(variables[bit], f"{cid}.{bit}")
+        wire.connect("GND", f"{cid}.D{i}")
+
+    def decoder(pin, states, negative=False):
+        net = wire.internal(f"{cid}_DEC{len(decodes)}")
+        expr = " | ".join(_equals(s) for s in states)
+        decodes.append({"net": net, "expr": f"~({expr})" if negative else expr})
+        wire.connect(net, pin)
+
+    if modulus == 16:
+        wire.connect("VCC", cid + ".LD_N")
+    else:
+        decoder(cid + ".LD_N", [modulus - 1], True)
+    ffs = []
+    for states in (rise, fall):
+        if not states:
+            continue
+        ff, _ = gate("74HC74")
+        decoder(ff + ".D", states)
+        wire.connect("VCC", ff + ".PRE_N")
+        wire.connect(reset, ff + ".CLR_N")
+        if not ffs:
+            wire.connect(clock, ff + ".CLK")
+        else:
+            nclk = wire.internal(f"{cid}_NCLK")
+            inverter(clock, nclk)
+            wire.connect(nclk, ff + ".CLK")
+        ffs.append(ff)
+    if len(ffs) == 1:
+        wire.connect(output, ffs[0] + (".Q_N" if invert else ".Q"))
+    else:
+        merge, ic = gate("74HC00", "74HC32")
+        for ff, pin in zip(ffs, ("A", "B")):
+            wire.connect(wire.internal(f"{cid}_P{pin}"), ff + (".Q_N" if ic == "74HC00" else ".Q"),
+                         f"{merge}.{pin}")
+        merged = wire.internal(f"{cid}_PULSE") if invert else output
+        wire.connect(merged, merge + ".Y")
+        if invert:
+            inverter(merged, output)
+
+    patch = wire.patch()
+    patch["add_outputs"] = [{"name": output, "net": output}]
+    base, _ = apply_patch(draft, patch)
+    # Invalid states either synchronously load zero or advance to overflow.
+    # Only reachable states constrain the minimized registered decodes.
+    invalid = " | ".join(_equals(s) for s in range(modulus, 16))
+    synth = comb_synth.synthesize_combinational_block(
+        base, outputs_spec=decodes, input_map=variables, inventory_limits=inventory,
+        dont_cares_expr=invalid or None)
+    if not synth.get("ok"):
+        return None, synth
+    patch["add_components"].extend(synth["added_components"])
+    patch["connect"].extend(synth["connect_nets"])
+    candidate, _ = apply_patch(draft, patch)
+    cycles = max(16, 4 * modulus)
+    sim = simulator.simulate_netlist(candidate, mode="seq", cycles=cycles, reset_cycles=1)
+    wave = (sim.get("half_cycle_sequences") or {}).get(output, "")
+    expected = ("1" * high + "0" * (period - high))
+    if (not sim.get("ok") or not sim.get("converged", True) or len(wave) != 2 * cycles
+            or wave[:period] not in expected * 2 or wave[period:] != wave[:-period]):
+        raise ModuleError("分频器候选未通过整板半拍自检，请检查现有电路和复位输入", "SELF_CHECK_FAILED")
+    details = {
+        "output": output, "clk_net": clock, "reset_n_net": reset,
+        "counter_id": cid, "modulus": modulus, "divisor": plan["divisor"],
+        "phase_decode": {"rising_old_count": rise, "falling_new_count": fall, "invert": invert},
+        "high_half_cycles": high, "period_half_cycles": period,
+        "self_verification": {"check": "divider_waveform", "cycles": cycles, "waveform": wave[:2*period]},
+    }
+    return patch, details
+
+
 def build_seq_module(draft, args: dict[str, Any], inventory, apply_patch):
     """Return an uncommitted patch; use the application's pure patch interpreter for verification."""
     wire = Wiring(draft, args.get("label", ""))
+    if args.get("kind") == "frequency_divider":
+        return _divider(wire, draft, args, inventory, apply_patch)
     if args.get("kind") == "display_driver":
         _display(wire, args)
         return wire.patch(), {"self_verification": {"check": "wiring_erc"}}
     if args.get("kind") != "counter_stage":
-        raise ModuleError("kind 必须为 counter_stage 或 display_driver")
+        raise ModuleError("kind 请使用 counter_stage、frequency_divider 或 display_driver")
     outputs, variables, counter = _counter(wire, args)
     patch = wire.patch()
     details = {"q_nets": counter.q_nets, "reset_mode": counter.mode}

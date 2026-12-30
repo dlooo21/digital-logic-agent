@@ -33,6 +33,7 @@ from pathlib import Path
 from typing import Any
 
 import chips as chips_mod
+import runtime_config
 
 # Trusted whitelisted physical chips whose Verilog port names & behavior strictly match chips.py.
 # Excludes analog/MOSFET (`CD4007`), interactive 1-pin switch marker (`SW`), and custom pinout-only chips.
@@ -46,7 +47,7 @@ TRUSTED_VERILOG_CHIPS = frozenset({
 })
 
 MAX_CROSS_SIM_CYCLES = 256
-_PROJECT_ROOT = Path(__file__).resolve().parent
+_PROJECT_ROOT = runtime_config.resolve_install_dir()
 _BUNDLED_IVERILOG_BIN = _PROJECT_ROOT / "runtime" / "iverilog" / "bin"
 _SUBPROC_CREATIONFLAGS = int(getattr(subprocess, "CREATE_NO_WINDOW", 0))
 _DEFAULT_MAX_OUTPUT_BYTES = 262_144
@@ -228,12 +229,17 @@ module _dla_74hc74(
   output wire Q, output wire Q_N
 );
   reg q_reg;
-  initial q_reg = 1'b0;
+  reg prev_clk;
+  initial begin
+    q_reg = 1'b0;
+    prev_clk = 1'bx;
+  end
+  always @(CLK) prev_clk <= CLK;
   always @(posedge CLK or negedge PRE_N or negedge CLR_N) begin
     if (PRE_N === 1'b0 && CLR_N === 1'b0) q_reg <= 1'b1;
     else if (PRE_N === 1'b0) q_reg <= 1'b1;
     else if (CLR_N === 1'b0) q_reg <= 1'b0;
-    else q_reg <= D;
+    else if (CLK === 1'b1 && prev_clk === 1'b0) q_reg <= D;
   end
   assign #14 Q = (PRE_N === 1'b0 && CLR_N === 1'b0) ? 1'b1 : q_reg;
   assign #14 Q_N = (PRE_N === 1'b0 && CLR_N === 1'b0) ? 1'b1 : ~q_reg;
@@ -245,12 +251,19 @@ module _dla_74hc161(
   output wire Q0, output wire Q1, output wire Q2, output wire Q3, output wire RCO
 );
   reg [3:0] q_reg;
-  initial q_reg = 4'd0;
+  reg prev_clk;
+  initial begin
+    q_reg = 4'd0;
+    prev_clk = 1'bx;
+  end
+  always @(CLK) prev_clk <= CLK;
   always @(posedge CLK or negedge CLR_N) begin
     if (CLR_N === 1'b0) q_reg <= 4'd0;
-    else if (LD_N === 1'b0) q_reg <= {D3, D2, D1, D0};
-    else if (LD_N === 1'b1 && ENP === 1'b1 && ENT === 1'b1) q_reg <= q_reg + 4'd1;
-    else if (LD_N === 1'bx || ENP === 1'bx || ENT === 1'bx) q_reg <= 4'bxxxx;
+    else if (CLK === 1'b1 && prev_clk === 1'b0) begin
+      if (LD_N === 1'b0) q_reg <= {D3, D2, D1, D0};
+      else if (LD_N === 1'b1 && ENP === 1'b1 && ENT === 1'b1) q_reg <= q_reg + 4'd1;
+      else if (LD_N === 1'bx || ENP === 1'bx || ENT === 1'bx) q_reg <= 4'bxxxx;
+    end
   end
   assign #15 {Q3, Q2, Q1, Q0} = q_reg;
   assign #16 RCO = (q_reg === 4'hF && ENT === 1'b1) ? 1'b1 : ((ENT === 1'b0 || q_reg !== 4'hF) ? 1'b0 : 1'bx);
@@ -263,10 +276,15 @@ module _dla_74hc191(
   output wire MAX_MIN, output wire RCO_N
 );
   reg [3:0] q_reg;
-  initial q_reg = 4'd0;
+  reg prev_clk;
+  initial begin
+    q_reg = 4'd0;
+    prev_clk = 1'bx;
+  end
+  always @(CLK) prev_clk <= CLK;
   always @(posedge CLK or negedge LOAD_N) begin
     if (LOAD_N === 1'b0) q_reg <= {D3, D2, D1, D0};
-    else if (CTEN_N === 1'b0) begin
+    else if (CLK === 1'b1 && prev_clk === 1'b0 && CTEN_N === 1'b0) begin
       if (D_U === 1'b0) q_reg <= q_reg + 4'd1;
       else if (D_U === 1'b1) q_reg <= q_reg - 4'd1;
       else q_reg <= 4'bxxxx;
@@ -285,12 +303,19 @@ module _dla_74hc194(
   output wire Q0, output wire Q1, output wire Q2, output wire Q3
 );
   reg [3:0] q_reg;
-  initial q_reg = 4'd0;
+  reg prev_clk;
+  initial begin
+    q_reg = 4'd0;
+    prev_clk = 1'bx;
+  end
+  always @(CLK) prev_clk <= CLK;
   always @(posedge CLK or negedge CLR_N) begin
     if (CLR_N === 1'b0) q_reg <= 4'd0;
-    else if (S1 === 1'b1 && S0 === 1'b1) q_reg <= {D3, D2, D1, D0};
-    else if (S1 === 1'b0 && S0 === 1'b1) q_reg <= {q_reg[2:0], DSR};
-    else if (S1 === 1'b1 && S0 === 1'b0) q_reg <= {DSL, q_reg[3:1]};
+    else if (CLK === 1'b1 && prev_clk === 1'b0) begin
+      if (S1 === 1'b1 && S0 === 1'b1) q_reg <= {D3, D2, D1, D0};
+      else if (S1 === 1'b0 && S0 === 1'b1) q_reg <= {q_reg[2:0], DSR};
+      else if (S1 === 1'b1 && S0 === 1'b0) q_reg <= {DSL, q_reg[3:1]};
+    end
   end
   assign #15 {Q3, Q2, Q1, Q0} = q_reg;
 endmodule
@@ -301,8 +326,13 @@ module _dla_74hc374(
   output wire Q0, output wire Q1, output wire Q2, output wire Q3, output wire Q4, output wire Q5, output wire Q6, output wire Q7
 );
   reg [7:0] q_reg;
-  initial q_reg = 8'd0;
-  always @(posedge CLK) q_reg <= {D7,D6,D5,D4,D3,D2,D1,D0};
+  reg prev_clk;
+  initial begin
+    q_reg = 8'd0;
+    prev_clk = 1'bx;
+  end
+  always @(CLK) prev_clk <= CLK;
+  always @(posedge CLK) if (CLK === 1'b1 && prev_clk === 1'b0) q_reg <= {D7,D6,D5,D4,D3,D2,D1,D0};
   assign #14 {Q7,Q6,Q5,Q4,Q3,Q2,Q1,Q0} = (OE_N === 1'b0) ? q_reg : ((OE_N === 1'b1) ? 8'bzzzzzzzz : 8'bxxxxxxxx);
 endmodule
 

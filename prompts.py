@@ -263,7 +263,8 @@ SYSTEM_PROMPT_TEMPLATE = """你是「数电实验专精离线助手」，面向�
 6. 最终用简洁中文回复：方案原理、验证结果（真值表或关键跳变/周期序列）、物理片数使用情况、关键引脚与硬件排雷提醒（如异步反馈毛刺风险、共阴/共阳极性、开漏上拉、0.1uF 去耦电容）。禁止虚构仿真结果或跳过工具直接口头声称通过。"""
 
 SYSTEM_PROMPT_TEMPLATE += """
-- 参数化计数级、74HC48 + SEG7_CC 显示级优先用 build_seq_module；多级计数优先共钟并将 carry_out 接下级 enable_in。
+- 参数化计数级（`counter_stage`）、74HC48 + SEG7_CC 显示级（`display_driver`）与通用整数/半整数分频器（`frequency_divider`）可使用 `build_seq_module`；多级计数优先共钟并将 `carry_out` 接下级 `enable_in`。分立触发器/门级电路（如 RS 锁存、异步计数器、移位流水灯、可控序列发生器）请直接按原理使用 `patch_netlist` / `synthesize_comb` / `import_structural_verilog` 自主设计，并自行编写与题目一致的 `simulate_netlist` 激励与 `assertions` 完成验收。
+- 若题目允许用 74HC161 及辅助触发器做整数或半整数分频，可用 `build_seq_module(kind="frequency_divider", divisor=目标比值, output="OUT")` 生成分频级接线，随后自行调用 `simulate_netlist` 附带与题目一致的 `freq_div` 断言检查分频比、同名沿间距和交叉验证，再出图；限定其他芯片或接法时按题意独立设计。
 - 通用设计与首错排查方法：
   1) **分块搭建**：先拆“核心计数/状态机 → 组合译码/输出整形 → 显示/外设”，在库存内选型；可用 `patch_netlist` 增量搭线，也可用 `import_structural_verilog` 用命名端口芯片例化一次性归一导入（仅限库内实体芯片，禁止行为级语法）。
   2) **首错定向排查**：`SPEC_FAIL` 时先查首个失败沿/拍（`first_failure_pin_window` / `first_mismatch_idx`），再用 `get_netlist_state(probe_signals=[...], probe_resolution='cycle'|'half_cycle')` 核对控制脚与上游信号；一次定位根因后合并改线。
@@ -630,7 +631,7 @@ TOOLS: list[dict[str, Any]] = [
                     "assertions": {
                         "type": "array",
                         "items": {"type": "object"},
-                        "description": "可选：独立功能验收断言列表（来源题意；请严格按当前网表的可观测量选型）：组合逻辑用 [{'type':'truth_table_expr','output':'S','expr':'A ^ B ^ Ci'}]；单输出波形/序列发生器用 [{'type':'output_sequence','output':'Y','expected':'01100011'}]（支持 resolution:'cycle'|'half_cycle'，多条件切换用 when_inputs）；多灯流水灯/多输出同步相位与移位方向用 [{'type':'output_vector_sequence','outputs':['L0','L1','L2','L3'],'expected':['0111','1011','1101','1110'],'cycle':true}]（允许整体循环移位，禁止各输出各自独立错拍旋转）；整数或分数分频用 [{'type':'freq_div','output':'Y','divisor':2.5}]（默认 require_uniform_edges=true 严格要求每次同名沿等间隔，不把非等间隔平均分频误判为等间隔；允许平均分频须显式传 require_uniform_edges:false）；寄存器状态序列用 [{'type':'state_sequence','expected':['0111','1011','1101','1110']}]；计数器内部周期与范围用 [{'type':'period','expected':10},{'type':'reg_range','reg':'U1','min':0,'max':9},{'type':'reg_coverage','reg':'U1','min':0,'max':9},{'type':'cross_transition','source':'U1','from':9,'to':0,'target':'U2','expect_delta':1,'mod':6}]；自启动/复位用 [{'type':'self_start','expected':true},{'type':'reset_state','expected':{'U1':'0000'}},{'type':'initial_state','expected':{'U1':'0000'}}]；display_sequence 仅限已接入 SEG7_CC/SEG7_CA 的电路（支持 expected / counter_spec / at_ticks / decimal_only）。传入后须全部通过(SPEC_PASS)才算验收通过。",
+                        "description": "可选：独立功能验收断言列表（来源题意；请严格按当前网表的可观测量选型）：组合逻辑用 [{'type':'truth_table_expr','output':'S','expr':'A ^ B ^ Ci'}]；单输出波形/序列发生器用 [{'type':'output_sequence','output':'Y','expected':'...'}]（支持 resolution:'cycle'|'half_cycle'；**若题目按控制输入切换不同输出序列，严禁在同一组单一控制激励下无条件混交两条互斥序列断言**，请改为 (a) 单次拼接多段激励，设 vector_layout='run_only'、cycles 不少于各分支长度之和，并为每条断言标注 when_inputs，如 [{'type':'output_sequence','output':'Y','expected':'...','when_inputs':{'X':0}},{'type':'output_sequence','output':'Y','expected':'...','when_inputs':{'X':1}}]；或 (b) 分两次分别设置各分支激励并各自只提交对应分支的断言）；多灯流水灯/多输出同步相位与移位方向用 [{'type':'output_vector_sequence','outputs':['L0','L1','L2','L3'],'expected':['0111','1011','1101','1110'],'cycle':true}]（允许整体循环移位，禁止各输出各自独立错拍旋转）；整数或分数分频用 [{'type':'freq_div','output':'Y','divisor':2.5}]（默认 require_uniform_edges=true 严格要求每次同名沿等间隔，不把非等间隔平均分频误判为等间隔；允许平均分频须显式传 require_uniform_edges:false）；寄存器状态序列用 [{'type':'state_sequence','expected':['0111','1011','1101','1110']}]；计数器内部周期与范围用 [{'type':'period','expected':10},{'type':'reg_range','reg':'U1','min':0,'max':9},{'type':'reg_coverage','reg':'U1','min':0,'max':9},{'type':'cross_transition','source':'U1','from':9,'to':0,'target':'U2','expect_delta':1,'mod':6}]；自启动/复位用 [{'type':'self_start','expected':true},{'type':'reset_state','expected':{'U1':'0000'}},{'type':'initial_state','expected':{'U1':'0000'}}]；display_sequence 仅限已接入 SEG7_CC/SEG7_CA 的电路（支持 expected / counter_spec / at_ticks / decimal_only）。传入后须全部通过(SPEC_PASS)才算验收通过。",
                     },
                     "cross_verify": {
                         "type": "boolean",
@@ -682,18 +683,23 @@ TOOLS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "build_seq_module",
-            "description": "库存感知的计数级或显示级。计数需 id/chip 和 modulus 或 end_value；使能默认 161 高、191 低，进位默认高，外部复位默认低。显示需 decoder_id/display_id/bcd_nets。位序均低位在前。apply 默认 true。",
+            "description": "库存感知的通用参数化时序模块综合（3 种 kind）：frequency_divider（74HC161+74HC74 通用整数/半整数等间隔分频器，只需 divisor，可选 duty_cycle/output/reset_n_net）；counter_stage（74HC161/191 计数级，需 id/chip 和 modulus 或 end_value）；display_driver（74HC48+SEG7_CC 显示级，需 decoder_id/display_id/bcd_nets）。接线参数数组（q_nets/bcd_nets）低位在前；apply 默认 true。生成后须由你自行编写与题目一致的 simulate_netlist 激励和 assertions 完成正式验收。",
             "parameters": {
                 "type": "object", "required": ["kind"], "additionalProperties": False,
                 "properties": {
-                    "kind": {"type": "string", "enum": ["counter_stage", "display_driver"]},
+                    "kind": {"type": "string", "enum": ["counter_stage", "display_driver", "frequency_divider"],
+                             "description": "通用时序模块类型：counter_stage / display_driver / frequency_divider。"},
+                    "divisor": {"type": "number", "description": "frequency_divider 专用，整数 2–16 或半整数 1.5–7.5。"},
+                    "duty_cycle": {"type": "number", "description": "可选，0 到 1 之间且高电平为整数个半拍。省略时尽量接近一半，等距时选较短的高电平。"},
+                    "output": {"type": "string", "description": "分频输出端口，默认 OUT。"},
+                    "reset_n_net": {"type": "string", "description": "分频器低有效复位输入，默认复用唯一 reset_n 输入或新建 RST_N。"},
                     **{key: {"type": "string"} for key in ("id", "label", "clk_net", "decoder_id", "display_id",
                                                          "seg_prefix", "rbi_net", "lt_net", "dp_net")},
                     "chip": {"type": "string", "enum": ["74HC161", "74HC191"]},
                     "modulus": {"type": "integer", "minimum": 2, "maximum": 16},
                     "start_value": {"type": "integer", "minimum": 0, "maximum": 14},
                     "end_value": {"type": "integer", "minimum": 1, "maximum": 15},
-                    "direction": {"type": "string", "enum": ["up", "down"]},
+                    "direction": {"type": "string", "enum": ["up", "down"], "description": "计数方向：up 或 down。"},
                     "reset_mode": {"type": "string", "enum": ["auto", "sync_load", "async_clear", "async_load"]},
                     "enable_in": _SEQ_PORT, "carry_out": _SEQ_PORT, "ext_reset": _SEQ_PORT,
                     "q_nets": {"type": "array", "items": {"type": "string"}, "minItems": 4, "maxItems": 4},
@@ -1052,7 +1058,8 @@ LIGHTWEIGHT_SYSTEM_PROMPT_TEMPLATE = """你是「数电实验专精离线助手�
 
 ## 核心工作流（强制确定性验收）
 1. 不确定芯片物理引脚或极性时，用 `lookup_chip` 批量查询真实引脚与陷阱。
-2. 搭建或修改电路：使用 `patch_netlist`（或 `build_seq_module` / `synthesize_comb` / `import_structural_verilog`），严守当前有效物理芯片片数上限。
+2. 搭建或修改电路：使用 `patch_netlist`（或通用综合工具 `build_seq_module` / `synthesize_comb` / `import_structural_verilog`），严守当前有效物理芯片片数上限。
+   `build_seq_module` 提供 3 类通用参数化时序模块：`frequency_divider`（74HC161+74HC74 通用分频）、`counter_stage`（计数级）、`display_driver`（74HC48+数码管）；其余分立电路按题意自行搭建，生成后须自行编写 `simulate_netlist` 激励与断言正式验收。
 3. 必须调用 `simulate_netlist` 附带与题目一致的功能 `assertions` 完成仿真验收（`SPEC_PASS`）；对分数分频可用 `verify_logic(mode='timing_plan')` 拆解半拍相位，对多灯移位用 `output_vector_sequence` 同步校验。
 4. 验收通过后调用 `render_schematic` 生成矢量原理图、波形与面包板接线表；若题目含多个电气独立的子题，完成当前子板后调用 `archive_subboard` 归档并释放物理芯片库存再搭建下一子题。
 5. 与用户语言保持一致，最终简洁总结方案原理、实测验证结论、物理 BOM 与硬件注意事项；严禁虚构仿真结果或绕过验证门禁。

@@ -2269,6 +2269,215 @@ _COND_SEQ_PAIR_RE = re.compile(
     r"(?<![A-Za-z0-9_])([A-Za-z][A-Za-z0-9_]{0,6})\s*=\s*([01])\s*(?:时|下|的时候)?[^\n。；;]{0,16}?(?:序列(?:为|是)?|循环输出|输出(?:序列)?(?:为|是)?)\s*([01]{4,32})",
     re.IGNORECASE,
 )
+_VEC_CHAIN_RE = re.compile(r"[（(]?[01]{2,16}[)）]?(?:\s*(?:→|->|=>)\s*[（(]?[01]{2,16}[)）]?)+")
+_VEC_LIST_RE = re.compile(r"[（(]?[01]{2,16}[)）]?(?:\s*[、,，]\s*[（(]?[01]{2,16}[)）]?){2,}")
+_VEC_CTX_RE = re.compile(r"(?:输出|序列|向量|循环|状态|依次|从左到右|按)", re.IGNORECASE)
+_VEC_COND_RE = re.compile(r"(?:当\s*)?(?<![A-Za-z0-9_])([A-Za-z][A-Za-z0-9_]{0,6})\s*=\s*([01])\s*(?:时|下|的时候)", re.IGNORECASE)
+_ORDERED_PORT_PATTERNS = (
+    re.compile(r"按\s*([A-Za-z][A-Za-z0-9_]*(?:\s*[、,，]\s*[A-Za-z][A-Za-z0-9_]*)+)\s*(?:从左到右|顺序|依次|排列)?"),
+    re.compile(r"(?:输出|端口)\s*[（(]\s*([A-Za-z][A-Za-z0-9_]*(?:\s*[、,，]\s*[A-Za-z][A-Za-z0-9_]*)+)\s*[）)]"),
+    re.compile(r"(?:输出|端口)\s*([A-Za-z][A-Za-z0-9_]*(?:\s*[、,，]\s*[A-Za-z][A-Za-z0-9_]*)+)\s*(?:从左到右|顺序|依次)"),
+)
+_CHIP_ROLE_REQ_RE = re.compile(
+    r"(?<![不勿禁非免未可仅])(?:用|使用|采用|基于|以)\s*(?:[一二两三四五六七八九十\d]+\s*[片个颗只]?\s*)?(74HC\d{2,3}[A-Z]?|CD40\d{2})(?![A-Za-z0-9])",
+    re.IGNORECASE,
+)
+_FORBIDDEN_CHIP_RE = re.compile(
+    r"(?:不用|不要用|勿用|禁止使用|禁止采用|不使用|不采用|禁用)\s*(?:[一二两三四五六七八九十\d]+\s*[片个颗只]?\s*)?(74HC\d{2,3}[A-Z]?|CD40\d{2})(?![A-Za-z0-9])",
+    re.IGNORECASE,
+)
+_CHIP_OPT_ESCAPE_RE = re.compile(r"(?:或|或者|等(?!间隔|宽|距|效|价|于|级|长)|可选|可用|任意|不限|如|例如|比如|参考|替代|也可用|亦可用)")
+_CHIP_FREE_CLAUSE_RE = re.compile(r"(?:器件不限|芯片不限|不限器件|不限芯片|任意芯片|自行选型|不限定芯片|不限定器件)")
+_CHIP_NEG_PREFIX_RE = re.compile(r"(?:不用|不要|勿用|禁止使用|禁止采用|不使用|不采用|禁用|非|除|除了)")
+_BIT_WIDTH_RE = re.compile(r"([两二三四五六七八\d]+)\s*位(?=\s*(?:异步|同步|二进制|可逆|加|减|计数|分频|移位|寄存))")
+_NON_CYCLIC_RE = re.compile(r"(?:不循环|非循环|无需循环|不要循环|单次|仅一次|non[\s-]*cyclic)", re.IGNORECASE)
+_INTERNAL_STATE_CHAIN_RE = re.compile(r"(?:状态|状态机|状态按|跳转|转移)")
+_EXPLICIT_EXT_OUTPUT_RE = re.compile(r"(?:输出|端口|引脚|LED|灯|信号)")
+_NAND_RS_STRUCT_RE = re.compile(
+    r"(?:(?:与非门|74HC00|74HC01|74HC03|\bNAND\b)[^\n。；;]{0,16}(?:基本\s*)?(?:RS|SR)\s*(?:触发器|锁存器)|(?:基本\s*)?(?:RS|SR)\s*(?:触发器|锁存器)[^\n。；;]{0,12}(?:与非门|74HC00|74HC01|74HC03|\bNAND\b))",
+    re.IGNORECASE,
+)
+
+
+def _parse_bit_width(clause: str) -> int | None:
+    m = _BIT_WIDTH_RE.search(str(clause or ""))
+    if not m:
+        return None
+    val = _cn_or_int(m.group(1))
+    if val is not None and 2 <= val <= 16:
+        return val
+    return None
+
+
+def _join_multiline_vector_text(text: str) -> str:
+    """Join wrapped vector contract lines such as '按 Q0、Q1 输出：\n00→01→10→11 循环' or '00→01→\n10→11' before clause splitting."""
+    raw_lines = str(text or "").splitlines()
+    if len(raw_lines) <= 1:
+        return str(text or "")
+    joined: list[str] = []
+    for ln in raw_lines:
+        cur = ln.strip()
+        if not cur:
+            joined.append("")
+            continue
+        if joined and joined[-1]:
+            prev = joined[-1]
+            prev_opens = bool(re.search(r"[：:,，、为是如下按]\s*$", prev))
+            prev_cont = bool(re.search(r"(?:→|->|=>|、|,|，)\s*$", prev))
+            cur_is_vec_start = bool(re.match(r"^[（(]?[01]{2,16}[)）]?", cur))
+            cur_is_vec_seq = bool(re.match(r"^[（(]?[01]{2,16}[)）]?\s*(?:→|->|=>|、|,|，)", cur))
+            if (prev_cont and cur_is_vec_start) or (prev_opens and cur_is_vec_seq):
+                joined[-1] = prev + cur
+                continue
+        joined.append(cur)
+    return "\n".join(joined)
+
+
+def _extract_required_vector_sequences(text: str) -> list[dict[str, Any]]:
+    """Extract explicit arrow-chained or comma/pause-mark-listed multi-bit binary output vector contracts with optional conditions."""
+    s = _join_multiline_vector_text(text)
+    if not s:
+        return []
+    out: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    for cl in re.split(r"[。；;\n]+", s):
+        cl_s = cl.strip()
+        if not cl_s or _BINARY_SEQ_NEG_RE.search(cl_s):
+            continue
+        if not _VEC_CTX_RE.search(cl_s):
+            continue
+        has_arrow = any(tok in cl_s for tok in ("→", "->", "=>"))
+        matches: list[tuple[int, str]] = []
+        if has_arrow:
+            for m in _VEC_CHAIN_RE.finditer(cl_s):
+                matches.append((m.start(), m.group(0)))
+        # Also match pause-mark/comma separated vector lists (stripping explicit input-vector spans first!)
+        cl_no_inp = _INPUT_VECTOR_SPAN_RE.sub(lambda mm: " " * (mm.end() - mm.start()), cl_s)
+        for m in _VEC_LIST_RE.finditer(cl_no_inp):
+            # Avoid overlapping with an arrow match already collected
+            if any(abs(m.start() - ms) < 2 for ms, _ in matches):
+                continue
+            # Require explicit output/sequence/vector/port keyword for comma-separated lists
+            if not re.search(r"(?:输出|序列|向量|端口)", cl_no_inp[:m.start() + 4]):
+                continue
+            matches.append((m.start(), m.group(0)))
+        if not matches:
+            continue
+        # Extract leading conditional input guard (e.g. '当 A=1 时...', '当 A=1、B=0 时...', or 'A=1 且 B=0 时...')
+        wi_norm: dict[str, int] = {}
+        cond_head = cl_s[:min(len(cl_s), min(ms for ms, _ in matches) + 1)]
+        for cm_grp in re.finditer(
+            r"(?:当\s*)?((?:(?<![A-Za-z0-9_])[A-Za-z][A-Za-z0-9_]{0,6}\s*=\s*[01](?:\s*(?:[,，、&]|且|并且|和|与|and)\s*)?)+)\s*(?:时|下|的时候)",
+            cond_head,
+            re.IGNORECASE,
+        ):
+            for kv_m in re.finditer(r"(?<![A-Za-z0-9_])([A-Za-z][A-Za-z0-9_]{0,6})\s*=\s*([01])", cm_grp.group(1)):
+                wi_norm[str(kv_m.group(1)).strip().upper()] = int(kv_m.group(2))
+        if not wi_norm:
+            for cm in _VEC_COND_RE.finditer(cond_head):
+                wi_norm[str(cm.group(1)).strip().upper()] = int(cm.group(2))
+        sub_parts = [p.strip() for p in re.split(r"[，,]", cl_s) if p.strip()]
+        prev_match_end = 0
+        for m_pos, raw_chain in matches:
+            parts = re.findall(r"[01]{2,16}", raw_chain)
+            if len(parts) < 2:
+                prev_match_end = m_pos + len(raw_chain)
+                continue
+            width = len(parts[0])
+            if width < 2 or any(len(p) != width for p in parts):
+                prev_match_end = m_pos + len(raw_chain)
+                continue
+            if len(parts) == 2 and not re.search(r"(?:输出|序列|向量)", cl_s):
+                prev_match_end = m_pos + len(raw_chain)
+                continue
+            chain_sub = cl_s
+            prev_sub = ""
+            acc_pos = 0
+            for sp_idx, sp in enumerate(sub_parts):
+                found_at = cl_s.find(sp, acc_pos)
+                if found_at != -1:
+                    if found_at <= m_pos < found_at + len(sp):
+                        chain_sub = sp
+                        prev_sub = sub_parts[sp_idx - 1] if sp_idx > 0 else ""
+                        break
+                    acc_pos = found_at + len(sp)
+            # Keep the full prefix from previous vector match up to m_pos so 3+ comma-separated ports ('按 Q2, Q1, Q0 输出 ...') are NEVER truncated!
+            prefix_seg = cl_s[prev_match_end:m_pos]
+            prev_match_end = m_pos + len(raw_chain)
+            port_ctx = f"{prefix_seg} {chain_sub}".strip()
+            if _INTERNAL_STATE_CHAIN_RE.search(port_ctx) and not _EXPLICIT_EXT_OUTPUT_RE.search(port_ctx):
+                continue
+            has_output_kw = bool(_EXPLICIT_EXT_OUTPUT_RE.search(port_ctx) or re.search(r"(?:向量)", chain_sub))
+            ports: list[str] = []
+            for pat in _ORDERED_PORT_PATTERNS:
+                pm = pat.search(port_ctx)
+                if pm:
+                    cand_ports = [x.strip().upper() for x in re.split(r"[、,，\s]+", pm.group(1)) if x.strip()]
+                    if len(cand_ports) == width and len(set(cand_ports)) == width:
+                        ports = cand_ports
+                        break
+            if not ports:
+                pm_bare = re.search(r"[（(]\s*([A-Za-z][A-Za-z0-9_]*(?:\s*[、,，]\s*[A-Za-z][A-Za-z0-9_]*)+)\s*[）)]", port_ctx)
+                if pm_bare:
+                    cand_ports = [x.strip().upper() for x in re.split(r"[、,，\s]+", pm_bare.group(1)) if x.strip()]
+                    if len(cand_ports) == width and len(set(cand_ports)) == width:
+                        ports = cand_ports
+            if not (has_output_kw or ports):
+                continue
+            cyclic = bool(re.search(r"(?:循环|周期|往复|依次循环|cycle)", chain_sub, re.IGNORECASE)) and not bool(_NON_CYCLIC_RE.search(chain_sub))
+            if not cyclic and not _NON_CYCLIC_RE.search(cl_s):
+                cyclic = bool(re.search(r"(?:循环|周期|往复|依次循环|cycle)", cl_s, re.IGNORECASE))
+            sig_payload: dict[str, Any] = {"outputs": ports, "expected": parts, "ordered": bool(ports), "cyclic": cyclic}
+            if wi_norm:
+                sig_payload["when_inputs"] = wi_norm
+            sig_h = hashlib.sha256(json.dumps(sig_payload, sort_keys=True).encode("utf-8")).hexdigest()[:10]
+            rid = f"output_vec:{sig_h}"
+            if rid in seen_ids:
+                continue
+            seen_ids.add(rid)
+            wi_lbl = f"（{','.join(f'{k}={v}' for k, v in sorted(wi_norm.items()))}）" if wi_norm else ""
+            out.append({
+                "id": rid,
+                "kind": "output_vector_sequence",
+                "label": f"输出向量序列 {'→'.join(parts)}" + (f"（按 {','.join(ports)}）" if ports else "") + wi_lbl + ("" if cyclic else "（单次）"),
+                "params": sig_payload,
+                "source_clause": cl_s[:120],
+            })
+    return out[:6]
+
+
+def _infer_device_role(clause: str, chip_u: str) -> str:
+    cl = str(clause or "")
+    if chip_u in ("74HC00", "74HC01", "74HC03") and _NAND_RS_STRUCT_RE.search(cl):
+        return "nand_rs_latch"
+    # P1-05: NEVER infer async_counter solely from chip model (e.g. synchronous 74HC74 counter!)
+    if ("异步" in cl or "ripple" in cl.lower()) and "同步" not in cl and (_COUNTER_DIR_RE.search(cl) or "计数" in cl) and not _LAMP_COUNT_RE.search(cl) and not _SHIFT_DIR_RE.search(cl):
+        return "async_counter"
+    if _SHIFT_DIR_RE.search(cl) or _LAMP_COUNT_RE.search(cl) or _LAMP_PATTERN_RE.search(cl):
+        return "shift_register"
+    if _FREQ_DIV_RE.search(cl):
+        return "freq_div"
+    if _MODULUS_RE.search(cl) or "计数" in cl:
+        return "counter"
+    return "general"
+
+
+_MANDATORY_VERIFIABLE_REQ_KINDS = frozenset({
+    "debounce",
+    "freq_div",
+    "counter_dir",
+    "modulus",
+    "lamp_count",
+    "lamp_pattern",
+    "shift_dir",
+    "output_sequence",
+    "output_vector_sequence",
+    "display_seg7",
+    "self_start",
+    "required_structure",
+    "required_device",
+    "forbidden_device",
+})
 
 
 def _extract_general_requirements(text: str) -> list[dict[str, Any]]:
@@ -2298,8 +2507,11 @@ def _extract_general_requirements(text: str) -> list[dict[str, Any]]:
             "source_clause": clause[:80],
         })
 
+    # Join multiline vector declarations BEFORE clause splitting (closes P0-03!)
+    body_joined = _join_multiline_vector_text(body)
     # Split into logical clauses (numbered items or sentence boundaries; NEVER split decimal numbers like 2.5!)
-    clauses = [c.strip() for c in re.split(r"(?:\n+|(?<=。)|(?<=；)|(?<=;)|(?=(?:^|\s)[1-9](?:\.(?!\d)|[、\)）])\s*))", body) if c and c.strip()]
+    clauses = [c.strip() for c in re.split(r"(?:\n+|(?<=。)|(?<=；)|(?<=;)|(?=(?:^|\s)[1-9](?:\.(?!\d)|[、\)）])\s*))", body_joined) if c and c.strip()]
+    text_declares_chip_free = bool(_CHIP_FREE_CLAUSE_RE.search(body_joined))
     for cl in clauses:
         matched_in_clause = False
         for m in _DEBOUNCE_RE.finditer(cl):
@@ -2337,7 +2549,11 @@ def _extract_general_requirements(text: str) -> list[dict[str, Any]]:
                 dir_k, dir_lbl = "up", "加法计数方向"
             else:
                 dir_k, dir_lbl = "down", "减法计数方向"
-            _add_item(f"counter_dir:{dir_k}", "counter_dir", dir_lbl, {"direction": dir_k}, cl)
+            c_params: dict[str, Any] = {"direction": dir_k}
+            bw_c = _parse_bit_width(cl)
+            if bw_c is not None:
+                c_params["bit_width"] = bw_c
+            _add_item(f"counter_dir:{dir_k}", "counter_dir", dir_lbl, c_params, cl)
             matched_in_clause = True
         for m in _MODULUS_RE.finditer(cl):
             mv = int(m.group(1) or m.group(2))
@@ -2379,11 +2595,72 @@ def _extract_general_requirements(text: str) -> list[dict[str, Any]]:
                 cl,
             )
             matched_in_clause = True
+        for vec_req in _extract_required_vector_sequences(cl):
+            _add_item(vec_req["id"], vec_req["kind"], vec_req["label"], vec_req["params"], vec_req["source_clause"])
+            matched_in_clause = True
         for seq in _extract_required_output_sequences(cl):
             if seq in cond_seqs_found:
                 continue
             _add_item(f"output_seq:{seq}", "output_sequence", f"输出序列 {seq}", {"expected": seq}, cl)
             matched_in_clause = True
+        # Hardware structure constraint: NAND cross-coupled RS latch (compatible with 74HC00/01/03 unless a specific IC is required)
+        if _NAND_RS_STRUCT_RE.search(cl) and not _REQ_NEGATION_RE.search(cl[:12]):
+            if not re.search(r"(?:可选|或其他|也可|任意)", cl):
+                _add_item(
+                    "req_struct:nand_rs_latch",
+                    "required_structure",
+                    "与非门交叉耦合 RS 锁存器结构",
+                    {"structure": "nand_rs_latch", "allowed_chips": ["74HC00", "74HC01", "74HC03"]},
+                    cl,
+                )
+                matched_in_clause = True
+        # Explicit forbidden device constraint (e.g. '不用74HC74')
+        for m_forb in _FORBIDDEN_CHIP_RE.finditer(cl):
+            f_chip_u = m_forb.group(1).upper()
+            _add_item(
+                f"forbid_dev:{f_chip_u}",
+                "forbidden_device",
+                f"禁止使用 {f_chip_u}",
+                {"chip": f_chip_u},
+                cl,
+            )
+            matched_in_clause = True
+        # Explicit device constraint (skip when chip freedom declared, negated, or phrased as optional/alternative)
+        if not text_declares_chip_free and not _CHIP_FREE_CLAUSE_RE.search(cl):
+            for m_dev in _CHIP_ROLE_REQ_RE.finditer(cl):
+                ctx_l = max(0, m_dev.start() - 6)
+                ctx_r = min(len(cl), m_dev.end() + 12)
+                # Bound pre_dev to the current comma sub-clause so '不用 74HC74，采用 74HC161' doesn't negate 74HC161!
+                raw_pre = cl[max(0, m_dev.start() - 12):m_dev.start()]
+                pre_dev = re.split(r"[，,。；;]", raw_pre)[-1]
+                if _CHIP_NEG_PREFIX_RE.search(pre_dev) or _REQ_NEGATION_RE.search(pre_dev):
+                    continue
+                if _CHIP_OPT_ESCAPE_RE.search(cl[ctx_l:ctx_r]):
+                    continue
+                chip_u = m_dev.group(1).upper()
+                role = _infer_device_role(cl, chip_u)
+                role_lbl = {
+                    "nand_rs_latch": "RS锁存",
+                    "async_counter": "异步计数",
+                    "shift_register": "移位寄存",
+                    "freq_div": "分频",
+                    "counter": "计数",
+                }.get(role, "核心功能")
+                dev_params: dict[str, Any] = {"chip": chip_u, "role": role}
+                if role in ("async_counter", "counter"):
+                    bw_d = _parse_bit_width(cl)
+                    if bw_d is not None:
+                        dev_params["bit_width"] = bw_d
+                if "同步" in cl and "异步" not in cl and (role in ("counter", "freq_div") or "计数" in cl or "分频" in cl or chip_u == "74HC74"):
+                    dev_params["sync_mode"] = "sync"
+                _add_item(
+                    f"req_dev:{chip_u}:{role}",
+                    "required_device",
+                    f"指定器件 {chip_u}（{role_lbl}）",
+                    dev_params,
+                    cl,
+                )
+                matched_in_clause = True
         if _SELF_START_REQ_RE.search(cl):
             _add_item("self_start", "self_start", "自启动能力", {}, cl)
             matched_in_clause = True
@@ -2421,12 +2698,13 @@ def _extract_subtasks(text: str) -> list[dict[str, Any]]:
     chunks = [
         c.strip(" \t\r\n。；;：:")
         for c in re.split(
-            r"(?:(?<=^)|(?<=[\s。；;：:\n]))(?=(?:[1-9](?:\.(?!\d)|[、\)）])|[（(][1-9][）)]|第[一二三四五六七八九\d]+[小]?题[：:、\s]?|子题\s*[1-9][：:、\s]?)\s*)",
+            r"(?:(?<=^)|(?<=[\s。；;：:\n])|(?<=[）)])(?=[1-9](?:\.(?!\d)|、)))(?=(?:[1-9](?:\.(?!\d)|[、\)）])|[（(][1-9][）)]|第[一二三四五六七八九\d]+[小]?题[：:、\s]?|子题\s*[1-9][：:、\s]?)\s*)",
             body,
         )
         if c and c.strip(" \t\r\n。；;：:")
     ]
-    # Fallback: if no numbered prefixes, split by semicolon/newline when >=2 distinct substantive engineering clauses exist
+    # Fallback: if no numbered prefixes, split by semicolon/newline ONLY for genuinely independent sub-tasks
+    # (NEVER split conditional operating modes of a single controllable circuit like '当 x=0 时...；当 x=1 时...')!
     numbered_chunks = [
         c for c in chunks
         if re.match(r"^(?:[1-9](?:\.(?!\d)|[、\)）])|[（(][1-9][）)]|第[一二三四五六七八九\d]+[小]?题|子题\s*[1-9])", c)
@@ -2434,8 +2712,21 @@ def _extract_subtasks(text: str) -> list[dict[str, Any]]:
     if len(numbered_chunks) >= 2:
         cand_chunks = numbered_chunks
     else:
+        _cond_mode_branch_re = re.compile(
+            r"^(?:当|若|如果|在|其中|要求|且|并且|同时|以及|[A-Za-z][A-Za-z0-9_]{0,6}\s*=\s*[01])",
+            re.IGNORECASE,
+        )
+        _single_ctrl_re = re.compile(r"(?:可控(?:序列|分频|计数)|模式切换|不同(?:输入|模式))")
         sep_chunks = [c.strip() for c in re.split(r"[；;\n]+", body) if c and c.strip()]
-        cand_chunks = sep_chunks if len(sep_chunks) >= 2 else []
+        if (
+            len(sep_chunks) >= 2
+            and not _single_ctrl_re.search(body)
+            and not any(_cond_mode_branch_re.search(sc) for sc in sep_chunks)
+            and all(_DESIGN_ACTION_CLAUSE_RE.search(sc) for sc in sep_chunks)
+        ):
+            cand_chunks = sep_chunks
+        else:
+            cand_chunks = []
 
     subtasks: list[dict[str, Any]] = []
     for raw_c in cand_chunks:
@@ -2460,6 +2751,7 @@ def _extract_subtasks(text: str) -> list[dict[str, Any]]:
             "source_text": clean_c[:240],
             "optional": bool(re.search(r"(?:选做|可选|optional)", raw_c, re.IGNORECASE)),
             "requirements": sub_reqs,
+            "revision": 1,
             "status": "pending",
             "board_id": "",
         })
@@ -2486,11 +2778,29 @@ def _resolve_active_subtask(
     draft: dict[str, Any] | None = None,
     *,
     explicit_subtask_id: str = "",
+    frozen_subtask_id: str = "",
     title_hint: str = "",
 ) -> dict[str, Any] | None:
-    """Resolve which subtask the current working board corresponds to (explicit -> draft/title match -> active -> first pending)."""
+    """Resolve which subtask the current working board corresponds to.
+
+    Precedence (R27 hardened):
+      1. `frozen_subtask_id` (immutable obligation provenance; 'global' -> None, never re-guesses from mutated draft!)
+      2. `explicit_subtask_id`
+      3. Strong explicit title/index hints (`子题N`/`第N题` or explicit title keyword score >= 5)
+      4. `sess['active_subtask_id']` (if still pending) — prevents a wrong swapped chip from hijacking subtask assignment!
+      5. Fallback structural chip-type heuristic when active_subtask_id is empty/completed
+      6. First pending subtask
+    """
     subs = _get_session_subtasks(sess)
     if len(subs) < 2:
+        return None
+    frz_id = str(frozen_subtask_id or "").strip()
+    if frz_id:
+        if frz_id == "global":
+            return None
+        for s in subs:
+            if str(s.get("id")) == frz_id or str(s.get("index")) == frz_id:
+                return s
         return None
     exp_id = str(explicit_subtask_id or "").strip()
     if exp_id:
@@ -2499,7 +2809,6 @@ def _resolve_active_subtask(
                 return s
     pending = [s for s in subs if s.get("status") != "completed"]
     pool = pending if pending else subs
-    # Score candidate subtasks against current draft structure + title hint
     draft_title = str((draft or {}).get("title") or "") if isinstance(draft, dict) else ""
     draft_desc = str((draft or {}).get("description") or "") if isinstance(draft, dict) else ""
     hint_txt = f"{title_hint} {draft_title} {draft_desc}".strip().lower()
@@ -2510,29 +2819,35 @@ def _resolve_active_subtask(
         any(str(c.get("chip") or "").upper() in ("74HC00", "74HC01", "74HC03") for c in comps) and not has_ff
     )
 
-    def _score_sub(s: dict[str, Any]) -> int:
+    def _title_score(s: dict[str, Any]) -> int:
+        if not hint_txt:
+            return 0
         sc = 0
         s_reqs = s.get("requirements") or []
         kinds = {str(r.get("kind") or "") for r in s_reqs if isinstance(r, dict)}
         s_txt = f"{s.get('title', '')} {s.get('source_text', '')}".lower()
-        if hint_txt:
-            for kw, kind_k in (
-                ("消抖", "debounce"), ("rs", "debounce"),
-                ("流水灯", "shift_dir"), ("右移", "shift_dir"), ("左移", "shift_dir"), ("灯", "lamp_count"),
-                ("加法", "counter_dir"), ("减法", "counter_dir"), ("计数", "counter_dir"), ("分频", "freq_div"),
-            ):
-                if kw in hint_txt and (kind_k in kinds or kw in s_txt):
-                    sc += 5
-            if "加法" in hint_txt and any(r.get("id") == "counter_dir:up" for r in s_reqs):
-                sc += 8
-            if "减法" in hint_txt and any(r.get("id") == "counter_dir:down" for r in s_reqs):
-                sc += 8
-            if "右移" in hint_txt and any(r.get("id") == "shift_dir:right" for r in s_reqs):
-                sc += 8
-            if "左移" in hint_txt and any(r.get("id") == "shift_dir:left" for r in s_reqs):
-                sc += 8
-            if re.search(rf"(?:子题|第)\s*{s.get('index')}", hint_txt):
-                sc += 10
+        for kw, kind_k in (
+            ("消抖", "debounce"), ("rs", "debounce"),
+            ("流水灯", "shift_dir"), ("右移", "shift_dir"), ("左移", "shift_dir"), ("灯", "lamp_count"),
+            ("加法", "counter_dir"), ("减法", "counter_dir"), ("计数", "counter_dir"), ("分频", "freq_div"),
+        ):
+            if kw in hint_txt and (kind_k in kinds or kw in s_txt):
+                sc += 5
+        if "加法" in hint_txt and any(r.get("id") == "counter_dir:up" for r in s_reqs):
+            sc += 8
+        if "减法" in hint_txt and any(r.get("id") == "counter_dir:down" for r in s_reqs):
+            sc += 8
+        if "右移" in hint_txt and any(r.get("id") == "shift_dir:right" for r in s_reqs):
+            sc += 8
+        if "左移" in hint_txt and any(r.get("id") == "shift_dir:left" for r in s_reqs):
+            sc += 8
+        if re.search(rf"(?:子题|第)\s*{s.get('index')}", hint_txt):
+            sc += 10
+        return sc
+
+    def _chip_score(s: dict[str, Any]) -> int:
+        sc = 0
+        kinds = {str(r.get("kind") or "") for r in (s.get("requirements") or []) if isinstance(r, dict)}
         if has_led and ("lamp_count" in kinds or "shift_dir" in kinds or "lamp_pattern" in kinds):
             sc += 4
         if has_nand_latch and not has_led and "debounce" in kinds:
@@ -2541,15 +2856,138 @@ def _resolve_active_subtask(
             sc += 3
         return sc
 
-    scored = sorted(pool, key=lambda s: (_score_sub(s), -int(s.get("index") or 0)), reverse=True)
-    if scored and _score_sub(scored[0]) > 0:
-        return scored[0]
+    # Step 3: Explicit numeric subtask index (e.g. '子题1' / '第1题') immediately locks that subtask!
+    if hint_txt:
+        idx_m = re.search(r"(?:子题|第)\s*([一二三四五六七八九\d]+)\s*[小]?题?", hint_txt)
+        if idx_m:
+            want_idx = _cn_or_int(idx_m.group(1))
+            if want_idx is not None:
+                for s in subs:
+                    if int(s.get("index") or -1) == want_idx:
+                        return s
+
+    # Step 4: Prefer active_subtask_id when it points to a pending subtask (ALWAYS beats keyword/chip heuristics!)
     act_id = str((sess or {}).get("active_subtask_id") or "")
     if act_id:
-        for s in pool:
+        for s in pending:
             if str(s.get("id")) == act_id:
                 return s
+
+    # Step 5: Fallback title/chip scoring ONLY when active_subtask_id is empty or already completed
+    if hint_txt:
+        t_scored = sorted(pool, key=lambda s: (_title_score(s), -int(s.get("index") or 0)), reverse=True)
+        if t_scored and _title_score(t_scored[0]) >= 5:
+            return t_scored[0]
+    c_scored = sorted(pool, key=lambda s: (_chip_score(s), -int(s.get("index") or 0)), reverse=True)
+    if c_scored and _chip_score(c_scored[0]) > 0:
+        return c_scored[0]
     return pool[0] if pool else None
+
+
+def _resolve_requirement_scope(
+    sess: dict[str, Any] | None,
+    draft: dict[str, Any] | None = None,
+    *,
+    explicit_subtask_id: str = "",
+    frozen_subtask_id: str = "",
+    title_hint: str = "",
+) -> dict[str, Any]:
+    """Single source-of-truth requirement scope resolver for classification, obligations, evaluation, and delivery gates."""
+    if not isinstance(sess, dict):
+        return {
+            "scope_id": "global",
+            "active_subtask": None,
+            "subtasks": [],
+            "scoped_requirements": [],
+            "global_requirements": [],
+            "effective_requirements": [],
+            "scope_text": "",
+            "is_multi_subtask": False,
+        }
+    reqs = sess.get("task_requirements") if isinstance(sess.get("task_requirements"), dict) else {}
+    ext_reqs = [r for r in (reqs.get("extracted_requirements") or []) if isinstance(r, dict)]
+    subtasks = _get_session_subtasks(sess)
+    full_txt = str(sess.get("full_requirement_text") or sess.get("initial_user_request") or "").strip()
+    is_multi = len(subtasks) >= 2
+    if not is_multi:
+        return {
+            "scope_id": "global",
+            "active_subtask": None,
+            "subtasks": subtasks,
+            "scoped_requirements": list(ext_reqs),
+            "global_requirements": [],
+            "effective_requirements": list(ext_reqs),
+            "scope_text": full_txt,
+            "is_multi_subtask": False,
+        }
+    active_sub = _resolve_active_subtask(
+        sess,
+        draft,
+        explicit_subtask_id=explicit_subtask_id,
+        frozen_subtask_id=frozen_subtask_id,
+        title_hint=title_hint,
+    )
+    if active_sub is None:
+        return {
+            "scope_id": "global",
+            "active_subtask": None,
+            "subtasks": subtasks,
+            "scoped_requirements": list(ext_reqs),
+            "global_requirements": [],
+            "effective_requirements": list(ext_reqs),
+            "scope_text": full_txt,
+            "is_multi_subtask": True,
+        }
+    # Explicit global_requirements & global_clarification_lines (P0-06) with legacy diff fallback
+    if "global_requirements" in reqs:
+        global_reqs = [r for r in (reqs.get("global_requirements") or []) if isinstance(r, dict) and r.get("id")]
+    else:
+        sub_all_req_ids = {
+            str(r.get("id") or "")
+            for s in subtasks
+            for r in (s.get("requirements") or [])
+            if isinstance(r, dict) and r.get("id")
+        }
+        global_reqs = [r for r in ext_reqs if str(r.get("id") or "") and str(r.get("id") or "") not in sub_all_req_ids]
+    scoped_reqs = [r for r in (active_sub.get("requirements") or []) if isinstance(r, dict) and r.get("id")]
+    eff_reqs: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    for r in scoped_reqs + global_reqs:
+        rid = str(r.get("id") or "")
+        if rid and rid not in seen_ids:
+            seen_ids.add(rid)
+            eff_reqs.append(r)
+    if "global_clarification_lines" in reqs:
+        extra_lines = [str(x).strip() for x in (reqs.get("global_clarification_lines") or []) if str(x).strip()]
+    else:
+        sub_texts = [str(s.get("source_text") or "").strip() for s in subtasks if str(s.get("source_text") or "").strip()]
+        extra_lines = []
+        for raw_ln in full_txt.splitlines():
+            ln = raw_ln.strip()
+            if not ln:
+                continue
+            if re.match(r"^请按「[^」]{1,80}」的规范设计电路并完成仿真与出图[：:]?$", ln):
+                continue
+            clean_ln = re.sub(r"^请按「[^」]{1,80}」的规范设计电路并完成仿真与出图[：:]\s*", "", ln).strip()
+            if not clean_ln:
+                continue
+            if any(clean_ln in st or st in clean_ln for st in sub_texts):
+                continue
+            covered_cnt = sum(1 for st in sub_texts if st[:18] in clean_ln)
+            if covered_cnt >= 2:
+                continue
+            extra_lines.append(clean_ln)
+    scope_txt = "\n".join([str(active_sub.get("source_text") or "").strip()] + extra_lines).strip()
+    return {
+        "scope_id": str(active_sub.get("id") or "global"),
+        "active_subtask": active_sub,
+        "subtasks": subtasks,
+        "scoped_requirements": scoped_reqs,
+        "global_requirements": global_reqs,
+        "effective_requirements": eff_reqs,
+        "scope_text": scope_txt or str(active_sub.get("source_text") or ""),
+        "is_multi_subtask": True,
+    }
 
 
 def _contra_ledger_key(sess: dict[str, Any] | None, elec_fp: str, scope_id: str = "") -> str:
@@ -2610,8 +3048,8 @@ def _get_led_active_polarities(draft: dict[str, Any]) -> dict[str, int]:
             if non_passive or len(res_on_net) != 1:
                 return cur
             rid_r = res_on_net[0]
-            p1 = pin_to_net.get((rid_r, "1")) or pin_to_net.get((rid_r, "A")) or ""
-            p2 = pin_to_net.get((rid_r, "2")) or pin_to_net.get((rid_r, "B")) or ""
+            p1 = pin_to_net.get((rid_r, "P1")) or pin_to_net.get((rid_r, "1")) or pin_to_net.get((rid_r, "A")) or ""
+            p2 = pin_to_net.get((rid_r, "P2")) or pin_to_net.get((rid_r, "2")) or pin_to_net.get((rid_r, "B")) or ""
             nxt = p2 if p1 == cur else (p1 if p2 == cur else "")
             if not nxt or nxt in seen:
                 return cur
@@ -2811,71 +3249,945 @@ def _canonicalize_numbered_vector_order(outs_u: list[str], vecs_u: list[str]) ->
     return canon_outs, canon_vecs
 
 
+def _resolve_physical_counter_weights(
+    draft: dict[str, Any],
+    sim: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """Derive unambiguous physical bit-weight maps STRICTLY from circuit topology (never guessing permutations).
+
+    Returns:
+      {
+        "net_info": {net_upper: (chain_id, weight, polarity)},   # empty/omitted for ambiguous nets
+        "chains": {chain_id: {"regs": [lsb..msb], "kind": "async_74hc74"|"msi", "width": int}},
+        "has_counter_topology": bool,
+        "ambiguous_nets": set[str],
+      }
+    """
+    result: dict[str, Any] = {
+        "net_info": {},
+        "chains": {},
+        "has_counter_topology": False,
+        "ambiguous_nets": set(),
+    }
+    if not isinstance(draft, dict) or not (draft.get("components") or []):
+        return result
+    try:
+        cn = _import_simulator()._CompiledNetlist(draft)
+    except Exception:
+        return result
+
+    net_claims: dict[str, list[tuple[str, int, str]]] = {}
+
+    def _claim_net(net_nm: str | None, chain_id: str, weight: int, polarity: str) -> None:
+        if not net_nm:
+            return
+        nu = str(net_nm).strip().upper()
+        if not nu or nu in ("VCC", "GND"):
+            return
+        tup = (chain_id, weight, polarity)
+        lst = net_claims.setdefault(nu, [])
+        if tup not in lst:
+            lst.append(tup)
+
+    # 1. MSI synchronous counters (74HC161 / 74HC191)
+    for cid in sorted(cn.comp_chips.keys()):
+        ch_u = str(cn.comp_chips[cid]["name"]).upper()
+        if ch_u in ("74HC161", "74HC191"):
+            chain_id = f"msi:{cid}"
+            result["chains"][chain_id] = {"regs": [cid], "kind": "msi", "width": 4}
+            result["has_counter_topology"] = True
+            for bit in range(4):
+                _claim_net(cn.get_pin_net(cid, f"Q{bit}"), chain_id, bit, "Q")
+
+    # 2. Async 74HC74 ripple chains (from structural edge wiring: Q/Q_N driving next FF CLK)
+    ffs = sorted(cid for cid, ch in cn.comp_chips.items() if str(ch["name"]).upper() == "74HC74")
+    if len(ffs) >= 2:
+        ff_out_nets: dict[str, tuple[str, str]] = {}
+        for f in ffs:
+            ff_out_nets[f] = (str(cn.get_pin_net(f, "Q") or ""), str(cn.get_pin_net(f, "Q_N") or ""))
+        succ: dict[str, list[str]] = {}
+        pred: dict[str, list[str]] = {}
+        for f0 in ffs:
+            q0, qn0 = ff_out_nets[f0]
+            for f1 in ffs:
+                if f1 == f0:
+                    continue
+                clk1 = str(cn.get_pin_net(f1, "CLK") or "")
+                if clk1 and clk1 in (q0, qn0):
+                    succ.setdefault(f0, []).append(f1)
+                    pred.setdefault(f1, []).append(f0)
+        # Only build unambiguous non-branching linear chains (in-degree <= 1, out-degree <= 1)
+        if succ:
+            result["has_counter_topology"] = True
+            roots = [f for f in ffs if f in succ and not pred.get(f)]
+            chain_idx = 0
+            for root in roots:
+                chain_regs = [root]
+                seen_r = {root}
+                cur = root
+                ok_linear = True
+                while cur in succ:
+                    nxts = succ[cur]
+                    if len(nxts) != 1:
+                        ok_linear = False
+                        break
+                    nxt = nxts[0]
+                    if len(pred.get(nxt) or []) != 1 or nxt in seen_r:
+                        ok_linear = False
+                        break
+                    seen_r.add(nxt)
+                    chain_regs.append(nxt)
+                    cur = nxt
+                if not ok_linear or len(chain_regs) < 2:
+                    continue
+                chain_idx += 1
+                chain_id = f"async:{chain_idx}:{chain_regs[0]}"
+                result["chains"][chain_id] = {"regs": chain_regs, "kind": "async_74hc74", "width": len(chain_regs)}
+                for wt, reg_id in enumerate(chain_regs):
+                    q_n, qn_n = ff_out_nets[reg_id]
+                    _claim_net(q_n, chain_id, wt, "Q")
+                    _claim_net(qn_n, chain_id, wt, "Q_N")
+
+    # Reject any net claimed by multiple conflicting chains/weights/polarities
+    for nu, claims in net_claims.items():
+        if len(claims) == 1:
+            result["net_info"][nu] = claims[0]
+        else:
+            result["ambiguous_nets"].add(nu)
+    return result
+
+
+def _normalize_counter_vector_to_msb_first(
+    draft: dict[str, Any],
+    sim: dict[str, Any] | None,
+    outs_u: list[str],
+    vecs_u: list[str],
+    *,
+    weights_info: dict[str, Any] | None = None,
+) -> tuple[list[str], str, str] | None:
+    """Permute an output_vector_sequence strictly into physical MSB-first order using circuit topology.
+
+    Returns `(msb_first_vecs, chain_id, polarity)` or `None` when mapping is missing/ambiguous/mixed-polarity.
+    """
+    if len(outs_u) < 2 or not vecs_u or any(len(v) != len(outs_u) or any(ch not in "01" for ch in v) for v in vecs_u):
+        return None
+    w_info = weights_info if isinstance(weights_info, dict) else _resolve_physical_counter_weights(draft, sim)
+    net_info = w_info.get("net_info") or {}
+    ambig = w_info.get("ambiguous_nets") or set()
+    out_to_net_u = {
+        str(o.get("name") or "").strip().upper(): str(o.get("net") or o.get("name") or "").strip().upper()
+        for o in (draft.get("outputs") or [])
+        if isinstance(o, dict) and o.get("name")
+    }
+    mapped: list[tuple[str, int, str, int]] = []
+    for pos, onm in enumerate(outs_u):
+        pnet = out_to_net_u.get(onm, onm)
+        if pnet in ambig or pnet not in net_info:
+            return None
+        cid_k, wt, pol = net_info[pnet]
+        mapped.append((cid_k, wt, pol, pos))
+    chain_ids = {m[0] for m in mapped}
+    pols = {m[2] for m in mapped}
+    if len(chain_ids) != 1 or len(pols) != 1:
+        return None
+    chain_id = next(iter(chain_ids))
+    pol = next(iter(pols))
+    weights = [m[1] for m in mapped]
+    if len(set(weights)) != len(weights) or set(weights) != set(range(len(outs_u))):
+        return None
+    # P0-04: Enforce FULL chain width for async 74HC74 ripple counters (prevents 2-bit LSB slice hiding broken MSB!)
+    cmeta = (w_info.get("chains") or {}).get(chain_id) or {}
+    c_width = int(cmeta.get("width") or 0)
+    if cmeta.get("kind") == "async_74hc74" and c_width >= 2 and len(outs_u) != c_width:
+        return None
+    if cmeta.get("kind") == "msi" and len(outs_u) < 4:
+        # Allow a narrower slice on an MSI counter ONLY if all higher Q bits stay constant 0 across simulation
+        cregs = list(cmeta.get("regs") or [])
+        sts = (sim or {}).get("states") if isinstance(sim, dict) else None
+        if cregs and isinstance(sts, list) and sts:
+            cid_m = cregs[0]
+            for st in sts:
+                rval = str(((st or {}).get("regs") or {}).get(cid_m) or "")
+                if len(rval) == 4:
+                    hi_bits = rval[:4 - len(outs_u)]
+                    if any(ch != "0" for ch in hi_bits):
+                        return None
+    # Sort strictly MSB -> LSB (descending weight)
+    msb_order = [m[3] for m in sorted(mapped, key=lambda x: x[1], reverse=True)]
+    norm_vecs = ["".join(v[idx] for idx in msb_order) for v in vecs_u]
+    return norm_vecs, chain_id, pol
+
+
+def _normalize_state_seq_to_msb_first(
+    draft: dict[str, Any],
+    sim: dict[str, Any] | None,
+    ss_l: list[str],
+    *,
+    weights_info: dict[str, Any] | None = None,
+) -> tuple[list[str], str] | None:
+    """Reorder a `state_sequence` into physical MSB-first order using exact `sim['states'][0]['regs']` bit layout.
+
+    Returns `(msb_first_states, chain_id)` or `None` when register layout is ambiguous or doesn't match one chain.
+    """
+    if not isinstance(sim, dict) or not ss_l or len(ss_l[0]) < 2:
+        return None
+    w = len(ss_l[0])
+    if any(len(s) != w or any(ch not in "01" for ch in s) for s in ss_l):
+        return None
+    sts = sim.get("states") or []
+    if not sts or not isinstance(sts[0], dict) or not isinstance(sts[0].get("regs"), dict):
+        return None
+    regs_map: dict[str, Any] = sts[0]["regs"]
+    reg_order = list(regs_map.keys())
+    bit_slices: dict[str, list[int]] = {}
+    cursor = 0
+    for rid in reg_order:
+        rval = str(regs_map.get(rid) or "")
+        rw = max(1, len(rval))
+        bit_slices[rid] = list(range(cursor, cursor + rw))
+        cursor += rw
+    if cursor != w:
+        return None
+    w_info = weights_info if isinstance(weights_info, dict) else _resolve_physical_counter_weights(draft, sim)
+    chains = w_info.get("chains") or {}
+    if len(chains) != 1:
+        return None
+    chain_id, cmeta = next(iter(chains.items()))
+    cregs = list(cmeta.get("regs") or [])
+    if cmeta.get("kind") == "msi" and len(cregs) == 1 and reg_order == cregs and w == 4:
+        # 74HC161 / 74HC191 regs string is already MSB-first (Q3..Q0)
+        return list(ss_l), chain_id
+    if cmeta.get("kind") == "async_74hc74" and set(reg_order) == set(cregs) and len(cregs) == w:
+        if any(len(bit_slices.get(r) or []) != 1 for r in cregs):
+            return None
+        msb_regs = list(reversed(cregs))
+        perm = [bit_slices[r][0] for r in msb_regs]
+        return ["".join(s[idx] for idx in perm) for s in ss_l], chain_id
+    return None
+
+
+def _compute_active_output_cone(draft: dict[str, Any], target_outputs: list[str] | None = None) -> tuple[set[str], set[str]]:
+    """Compute (active_component_ids, active_nets_upper) by backward traversal from target outputs (or all declared outputs & LED/SEG7)."""
+    try:
+        cn = _import_simulator()._CompiledNetlist(draft)
+    except Exception:
+        return set(), set()
+    want_out_u = {str(x).strip().upper() for x in (target_outputs or []) if str(x).strip()} if target_outputs is not None else None
+    seed_nets: set[str] = set()
+    seed_comps: set[str] = set()
+    for o in (draft.get("outputs") or []):
+        if isinstance(o, dict) and o.get("name"):
+            onm_u = str(o.get("name") or "").strip().upper()
+            if want_out_u is not None and onm_u not in want_out_u:
+                continue
+            onet = str(o.get("net") or o.get("name") or "").strip()
+            if onet:
+                seed_nets.add(onet)
+    if want_out_u is None:
+        for cid, ch in cn.comp_chips.items():
+            ch_u = str(ch["name"]).upper()
+            if ch_u in ("LED", "SEG7_CC", "SEG7_CA"):
+                seed_comps.add(cid)
+                comp = cn.comps.get(cid) or {}
+                unit = str(comp.get("unit") or "A")
+                for pname in (ch.get("units", {}).get(unit) or {}):
+                    pn = cn.get_pin_net(cid, pname)
+                    if pn and pn not in ("VCC", "GND"):
+                        seed_nets.add(pn)
+
+    visited_nets: set[str] = set()
+    visited_comps: set[str] = set(seed_comps)
+    queue: list[str] = list(seed_nets)
+    while queue:
+        net_nm = queue.pop()
+        if not net_nm or net_nm in visited_nets or net_nm in ("VCC", "GND"):
+            continue
+        visited_nets.add(net_nm)
+        for nd in (cn.net_nodes.get(net_nm) or []):
+            if "." not in nd:
+                continue
+            cid, _ = nd.split(".", 1)
+            pmeta = cn.pin_meta.get(nd) or {}
+            comp = cn.comps.get(cid)
+            chip = cn.comp_chips.get(cid)
+            if not comp or not chip:
+                continue
+            is_res = str(chip["name"]).upper() == "RES"
+            if pmeta.get("dir") in ("out", "inout") or is_res:
+                if cid in visited_comps:
+                    continue
+                visited_comps.add(cid)
+                unit = str(comp.get("unit") or "A")
+                for pname, pm in (chip.get("units", {}).get(unit) or {}).items():
+                    if is_res or pm.get("dir") in ("in", "inout"):
+                        in_net = cn.get_pin_net(cid, pname)
+                        if in_net and in_net not in ("VCC", "GND") and in_net not in visited_nets:
+                            queue.append(in_net)
+    return visited_comps, {n.upper() for n in visited_nets}
+
+
+def _device_causally_affects_target_outputs(
+    draft: dict[str, Any],
+    sim: dict[str, Any] | None,
+    device_ids: set[str],
+    target_outputs: list[str],
+) -> bool:
+    """Counterfactual clamp check (P0-05): prove `device_ids` actually affects `target_outputs`.
+
+    Replaces outputs of `device_ids` with constant 0 and constant 1; if EITHER clamp yields the exact same
+    waveform / truth table on ALL `target_outputs`, the device is logically masked (e.g. NAND(161.Q0, GND)) -> False!
+    """
+    if not device_ids or not target_outputs or not isinstance(sim, dict) or not sim.get("ok"):
+        return False
+    sim_mod = _import_simulator()
+    try:
+        cn = sim_mod._CompiledNetlist(draft)
+    except Exception:
+        return False
+    is_seq = sim.get("mode") == "sequential"
+    hc_orig = sim.get("half_cycle_sequences") if isinstance(sim.get("half_cycle_sequences"), dict) else {}
+    seq_orig = sim.get("sequences") if isinstance(sim.get("sequences"), dict) else {}
+    orig_tt = sim.get("truth_table") if isinstance(sim.get("truth_table"), list) else []
+    target_u = [str(o).strip() for o in target_outputs if str(o).strip()]
+    if not target_u:
+        return False
+    # Build original trace signatures using exact run-cycle count from waveform (excluding reset rows!)
+    if is_seq:
+        use_hc = bool(hc_orig) and all(o in hc_orig for o in target_u)
+        orig_map = {o: str((hc_orig if use_hc else seq_orig).get(o) or "") for o in target_u}
+        if any(not v for v in orig_map.values()):
+            return False
+        step_per_cyc = 2 if use_hc else 1
+        avail_cycs = min(len(v) // step_per_cyc for v in orig_map.values())
+        n_cycles = max(1, min(avail_cycs, 24))
+        orig_len = n_cycles * step_per_cyc
+        orig_sig = {o: orig_map[o][:orig_len] for o in target_u}
+        # Preserve original reset_cycles when known
+        rst_ev = sim.get("reset_evidence") if isinstance(sim.get("reset_evidence"), dict) else {}
+        rc = int(rst_ev.get("reset_cycles") or 0)
+        orig_run_states = [st for st in (sim.get("states") or []) if isinstance(st, dict) and st.get("phase") == "run"]
+        if not orig_run_states:
+            orig_run_states = [st for st in (sim.get("states") or []) if isinstance(st, dict)]
+        non_clk_inputs = [
+            str(inp["name"])
+            for inp in (draft.get("inputs") or [])
+            if isinstance(inp, dict) and inp.get("name") and str(inp.get("kind") or "") not in ("clock", "reset_n", "reset")
+        ]
+        vecs: list[dict[str, Any]] | None = None
+        if non_clk_inputs and orig_run_states:
+            vecs = [{k: (st.get("inputs") or {}).get(k) for k in non_clk_inputs if k in (st.get("inputs") or {})} for st in orig_run_states[:n_cycles]]
+            if not any(vecs):
+                vecs = None
+    else:
+        if not orig_tt:
+            return False
+        orig_sig = {
+            o: "".join(str((r.get("outputs") or {}).get(o, "X")) for r in orig_tt)
+            for o in target_u
+        }
+        use_hc = False
+        n_cycles = 0
+        rc = 0
+        vecs = None
+
+    def _build_clamped(clamp_rail: str) -> dict[str, Any]:
+        nl_c = copy.deepcopy(draft)
+        nl_c["components"] = [c for c in (nl_c.get("components") or []) if isinstance(c, dict) and str(c.get("id") or "") not in device_ids]
+        driven_by_dev: set[str] = set()
+        for net_d in (nl_c.get("nets") or []):
+            if not isinstance(net_d, dict):
+                continue
+            nm = str(net_d.get("name") or "").strip()
+            if not nm or nm in ("VCC", "GND"):
+                continue
+            nds = [str(x) for x in (net_d.get("nodes") or [])]
+            has_dev_out = any(
+                "." in nd and nd.split(".", 1)[0] in device_ids and (cn.pin_meta.get(nd) or {}).get("dir") in ("out", "inout")
+                for nd in nds
+            )
+            if has_dev_out:
+                driven_by_dev.add(nm)
+        # Re-route remaining consumer nodes on dev-driven nets to clamp_rail
+        new_nets: list[dict[str, Any]] = []
+        rail_nodes_add: list[str] = []
+        rail_net_obj: dict[str, Any] | None = None
+        for net_d in (nl_c.get("nets") or []):
+            if not isinstance(net_d, dict):
+                continue
+            nm = str(net_d.get("name") or "").strip()
+            nds = [str(x) for x in (net_d.get("nodes") or []) if not ("." in str(x) and str(x).split(".", 1)[0] in device_ids)]
+            if nm == clamp_rail:
+                rail_net_obj = {"name": nm, "nodes": nds}
+                new_nets.append(rail_net_obj)
+            elif nm in driven_by_dev:
+                # If another non-dev driver still exists on this net, leave it intact; otherwise clamp consumers to rail!
+                has_other_drv = any(
+                    (nd in cn.inputs) or ("." in nd and (cn.pin_meta.get(nd) or {}).get("dir") in ("out", "inout"))
+                    for nd in nds
+                )
+                if has_other_drv:
+                    if nds:
+                        new_nets.append({"name": nm, "nodes": nds})
+                else:
+                    for nd in nds:
+                        if nd not in rail_nodes_add:
+                            rail_nodes_add.append(nd)
+            else:
+                if nds:
+                    new_nets.append({"name": nm, "nodes": nds})
+        if rail_nodes_add:
+            if rail_net_obj is None:
+                rail_net_obj = {"name": clamp_rail, "nodes": []}
+                new_nets.append(rail_net_obj)
+            for nd in rail_nodes_add:
+                if nd not in rail_net_obj["nodes"]:
+                    rail_net_obj["nodes"].append(nd)
+        nl_c["nets"] = new_nets
+        # Remap any declared outputs pointing directly to removed dev-only nets; keep non-target outputs clean
+        remapped_outs: list[dict[str, Any]] = []
+        target_set_u = {o.upper() for o in target_u}
+        for o in (nl_c.get("outputs") or []):
+            if isinstance(o, dict) and o.get("name"):
+                onm = str(o.get("name") or "").strip()
+                onet = str(o.get("net") or onm).strip()
+                if onet in driven_by_dev and not any(n["name"] == onet for n in new_nets):
+                    if onm.upper() in target_set_u:
+                        remapped_outs.append({**o, "net": clamp_rail})
+                    # Drop dangling non-target output declarations so ERC doesn't falsely fail
+                else:
+                    remapped_outs.append(o)
+        nl_c["outputs"] = remapped_outs
+        # Clean dangling single-node non-rail nets left behind after removing device_ids
+        cleaned_nets: list[dict[str, Any]] = []
+        for n_d in nl_c["nets"]:
+            nm = str(n_d.get("name") or "").strip()
+            nds = list(n_d.get("nodes") or [])
+            if not nds:
+                continue
+            if nm in ("VCC", "GND") or len(nds) >= 1:
+                cleaned_nets.append({"name": nm, "nodes": nds})
+        nl_c["nets"] = cleaned_nets
+        return nl_c
+
+    def _dev_directly_drives_target() -> bool:
+        out_net_map = {
+            str(o.get("name") or "").strip(): str(o.get("net") or o.get("name") or "").strip()
+            for o in (draft.get("outputs") or [])
+            if isinstance(o, dict) and o.get("name")
+        }
+        for o in target_u:
+            tnet = out_net_map.get(o, o)
+            if not tnet:
+                continue
+            for nd in (cn.net_nodes.get(tnet) or []):
+                if "." in nd and nd.split(".", 1)[0] in device_ids and (cn.pin_meta.get(nd) or {}).get("dir") in ("out", "inout"):
+                    if len(set(orig_sig.get(o, ""))) >= 2:
+                        return True
+        return False
+
+    differs_both = True
+    for rail in ("GND", "VCC"):
+        clamped = _build_clamped(rail)
+        if not clamped.get("components"):
+            # Device was the entire circuit driving target_outputs -> clearly causal if target isn't constant rail!
+            rail_bit = "0" if rail == "GND" else "1"
+            if all(set(v) == {rail_bit} for v in orig_sig.values()):
+                differs_both = False
+            continue
+        try:
+            if is_seq:
+                sim_c = sim_mod.simulate_netlist(
+                    clamped,
+                    mode="seq",
+                    cycles=n_cycles,
+                    reset_cycles=rc,
+                    vectors=vecs,
+                    check_self_start=False,
+                )
+                hc_c = sim_c.get("half_cycle_sequences") if isinstance(sim_c.get("half_cycle_sequences"), dict) else {}
+                sq_c = sim_c.get("sequences") if isinstance(sim_c.get("sequences"), dict) else {}
+                c_map = {o: str((hc_c if use_hc else sq_c).get(o) or "") for o in target_u}
+                c_len = n_cycles * 2 if use_hc else n_cycles
+                c_sig = {o: c_map[o][:c_len] for o in target_u}
+            else:
+                sim_c = sim_mod.simulate_netlist(clamped, mode="comb")
+                tt_c = sim_c.get("truth_table") if isinstance(sim_c.get("truth_table"), list) else []
+                c_sig = {
+                    o: "".join(str((r.get("outputs") or {}).get(o, "X")) for r in tt_c)
+                    for o in target_u
+                }
+        except Exception:
+            if not _dev_directly_drives_target():
+                differs_both = False
+                break
+            continue
+        if not sim_c.get("ok"):
+            # Fail-closed: only treat clamp failure as causal if target_u was directly driven by device_ids and non-constant!
+            if not _dev_directly_drives_target():
+                differs_both = False
+                break
+            continue
+        if c_sig == orig_sig:
+            differs_both = False
+            break
+    return differs_both
+
+
+_SEQ_ICS = frozenset({"74HC74", "74HC161", "74HC191", "74HC194", "74HC193", "74HC90"})
+
+
+def _is_comb_identity_buffer_bypass(
+    draft: dict[str, Any],
+    sim: dict[str, Any] | None,
+    active_matching: set[str],
+    target_outs: list[str],
+    *,
+    reject_single_output_inverter: bool = False,
+) -> bool:
+    """Detect double-inverter / identity-buffer (and pure output-tacked single-inverter for freq_div) bypasses."""
+    if not active_matching or not target_outs or not isinstance(sim, dict) or not sim.get("ok"):
+        return False
+    try:
+        cn = _import_simulator()._CompiledNetlist(draft)
+    except Exception:
+        return False
+    # Identify external non-rail input nets entering active_matching and exiting output nets
+    ext_in_nets: set[str] = set()
+    exit_out_nets: set[str] = set()
+    drives_non_output_comp = False
+    for cid in active_matching:
+        comp = cn.comps.get(cid) or {}
+        chip = cn.comp_chips.get(cid) or {}
+        unit = str(comp.get("unit") or "A")
+        for pname, pm in (chip.get("units", {}).get(unit) or {}).items():
+            net_nm = cn.get_pin_net(cid, pname)
+            if not net_nm or net_nm in ("VCC", "GND"):
+                continue
+            pdir = pm.get("dir")
+            if pdir == "in":
+                # Driven by something outside active_matching?
+                has_ext_drv = any(
+                    (nd in cn.inputs) or (
+                        "." in nd
+                        and nd.split(".", 1)[0] not in active_matching
+                        and (cn.pin_meta.get(nd) or {}).get("dir") in ("out", "inout")
+                    )
+                    for nd in (cn.net_nodes.get(net_nm) or [])
+                )
+                if has_ext_drv:
+                    ext_in_nets.add(net_nm)
+            elif pdir in ("out", "inout"):
+                ext_consumers = [
+                    nd.split(".", 1)[0]
+                    for nd in (cn.net_nodes.get(net_nm) or [])
+                    if "." in nd and nd.split(".", 1)[0] not in active_matching
+                ]
+                if ext_consumers:
+                    drives_non_output_comp = True
+                if ext_consumers or any(str(o.get("net") or o.get("name") or "") == net_nm for o in (draft.get("outputs") or []) if isinstance(o, dict)):
+                    exit_out_nets.add(net_nm)
+    if len(ext_in_nets) != 1 or not exit_out_nets:
+        return False
+    src_net = next(iter(ext_in_nets))
+
+    def _net_wave(nm: str) -> str:
+        hc_nt = sim.get("half_cycle_net_traces") if isinstance(sim.get("half_cycle_net_traces"), dict) else {}
+        nt = sim.get("net_traces") if isinstance(sim.get("net_traces"), dict) else {}
+        hc_sq = sim.get("half_cycle_sequences") if isinstance(sim.get("half_cycle_sequences"), dict) else {}
+        sq = sim.get("sequences") if isinstance(sim.get("sequences"), dict) else {}
+        for mp in (hc_nt, nt, hc_sq, sq):
+            val = mp.get(nm)
+            if isinstance(val, str) and val:
+                return val.upper()
+            if isinstance(val, list) and val:
+                return "".join(str(x) for x in val).upper()
+        return ""
+
+    src_w = _net_wave(src_net)
+    if not src_w or "X" in src_w or len(set(src_w)) < 2:
+        return False
+    src_inv = "".join("1" if ch == "0" else ("0" if ch == "1" else ch) for ch in src_w)
+    out_to_net = {
+        str(o.get("name") or "").strip(): str(o.get("net") or o.get("name") or "").strip()
+        for o in (draft.get("outputs") or [])
+        if isinstance(o, dict) and o.get("name")
+    }
+    check_nets = set(exit_out_nets) | {out_to_net[o] for o in target_outs if out_to_net.get(o) in exit_out_nets}
+    if not check_nets:
+        return False
+    if all(_net_wave(en) == src_w for en in check_nets):
+        return True
+    if reject_single_output_inverter and (not drives_non_output_comp) and all(_net_wave(en) == src_inv for en in check_nets):
+        return True
+    return False
+
+
+def _verify_device_functional_participation(
+    draft: dict[str, Any],
+    sim: dict[str, Any] | None,
+    chip_u: str,
+    role: str,
+    ev_diag: dict[str, Any],
+    *,
+    sim_erc_ok: bool,
+    sim_is_seq_ok: bool,
+    passed_list: list[dict[str, Any]] | None = None,
+    active_cone: tuple[set[str], set[str]] | None = None,
+    scope_eff_reqs: list[dict[str, Any]] | None = None,
+    passed_state_seqs: list[tuple[list[str], bool]] | None = None,
+    passed_periods: list[int] | None = None,
+    req_params: dict[str, Any] | None = None,
+    output_seq_div_checker: Any = None,
+) -> bool:
+    """Strictly verify `chip_u` causally participates in the requirement's verified target outputs (never BOM/DEBUG/masked/identity-buffer logic!)."""
+    chip_want = str(chip_u or "").strip().upper()
+    if not chip_want or not sim_erc_ok:
+        return False
+    comps = [c for c in (draft.get("components") or []) if isinstance(c, dict)]
+    matching_ids = {str(c["id"]) for c in comps if c.get("id") and str(c.get("chip") or "").strip().upper() == chip_want}
+    if not matching_ids:
+        return False
+    r_params = req_params if isinstance(req_params, dict) else {}
+    req_bw = r_params.get("bit_width")
+    req_sync_mode = str(r_params.get("sync_mode") or "")
+    eff_reqs = scope_eff_reqs or []
+    eff_kinds = {str(r.get("kind") or "") for r in eff_reqs if isinstance(r, dict)}
+    eff_role = str(role or "general")
+    if eff_role == "general" and eff_kinds:
+        if "debounce" in eff_kinds and chip_want in ("74HC00", "74HC01", "74HC03"):
+            eff_role = "nand_rs_latch"
+        elif "freq_div" in eff_kinds and not (eff_kinds & {"counter_dir", "shift_dir", "lamp_count", "output_vector_sequence"}):
+            eff_role = "freq_div"
+        elif (eff_kinds & {"shift_dir", "lamp_count", "lamp_pattern"}) and "freq_div" not in eff_kinds:
+            eff_role = "shift_register"
+        elif (eff_kinds & {"counter_dir", "modulus"}) and "freq_div" not in eff_kinds:
+            eff_role = "counter"
+    if req_bw is None and eff_role in ("async_counter", "counter", "general"):
+        for r_bw in eff_reqs:
+            if isinstance(r_bw, dict) and r_bw.get("kind") == "counter_dir":
+                bw_cand = (r_bw.get("params") or {}).get("bit_width")
+                if isinstance(bw_cand, int) and bw_cand >= 2:
+                    req_bw = bw_cand
+                    break
+
+    if eff_role == "nand_rs_latch":
+        db_res = _import_simulator().verify_rs_debounce_latch(draft)
+        if not (isinstance(db_res, dict) and db_res.get("verified")):
+            return False
+        latch_gates = {str(g) for g in (db_res.get("gates") or [])}
+        return bool(latch_gates and latch_gates.issubset(matching_ids))
+
+    # Derive target_outputs strictly from requirement-matching verified assertions (never arbitrary DEBUG outputs!)
+    p_list = passed_list or []
+    target_outs: list[str] = []
+    def _add_out(nm: Any) -> None:
+        s = str(nm or "").strip()
+        if s and s not in target_outs:
+            target_outs.append(s)
+
+    if eff_role == "freq_div":
+        lv_fd = _import_logic_verifier()
+        req_div_fracs = [
+            lv_fd._parse_exact_half_int_divisor((r.get("params") or {}).get("divisor"))[0]
+            for r in eff_reqs
+            if isinstance(r, dict) and r.get("kind") == "freq_div"
+        ]
+        req_div_fracs = [f for f in req_div_fracs if f is not None]
+        for a in p_list:
+            at_l = str(a.get("type") or "").lower()
+            if at_l == "freq_div":
+                a_frac = lv_fd._parse_exact_half_int_divisor(a.get("divisor", a.get("expected")))[0]
+                if (not req_div_fracs) or (a_frac is not None and a_frac in req_div_fracs):
+                    _add_out(a.get("output"))
+            elif at_l == "output_sequence" and req_div_fracs and callable(output_seq_div_checker):
+                for df_req in req_div_fracs:
+                    div_arg = int(df_req) if df_req.denominator == 1 else float(df_req)
+                    if output_seq_div_checker(a, div_arg):
+                        _add_out(a.get("output"))
+                        break
+        if not target_outs:
+            return False
+    elif eff_role == "shift_register":
+        req_lamps = [
+            int((r.get("params") or {}).get("count") or 0)
+            for r in eff_reqs
+            if isinstance(r, dict) and r.get("kind") == "lamp_count" and int((r.get("params") or {}).get("count") or 0) >= 2
+        ]
+        led_pol_by_net = _get_led_active_polarities(draft)
+        out_to_net_u = {
+            str(o.get("name") or "").strip().upper(): str(o.get("net") or o.get("name") or "").strip().upper()
+            for o in (draft.get("outputs") or [])
+            if isinstance(o, dict) and o.get("name")
+        }
+        for a in p_list:
+            if str(a.get("type") or "").lower() == "output_vector_sequence":
+                outs_a = [str(o).strip() for o in (a.get("outputs") or []) if str(o).strip()]
+                if req_lamps and len(outs_a) not in req_lamps:
+                    continue
+                if led_pol_by_net:
+                    if not all(out_to_net_u.get(o.upper(), o.upper()) in led_pol_by_net for o in outs_a):
+                        continue
+                for o in outs_a:
+                    _add_out(o)
+        if not target_outs:
+            return False
+    elif eff_role in ("async_counter", "counter"):
+        for a in p_list:
+            at_l = str(a.get("type") or "").lower()
+            if at_l == "output_vector_sequence":
+                for o in (a.get("outputs") or []):
+                    _add_out(o)
+            elif at_l in ("freq_div", "output_sequence"):
+                _add_out(a.get("output"))
+        if not target_outs:
+            for c in (ev_diag.get("async_cascades") or []):
+                for o in (c.get("external_outputs") or []):
+                    _add_out(o)
+        # P1-D: Allow MSI 74HC161/74HC191 counters verified with state_sequence/period (no external vector outputs asserted)!
+        if not target_outs and chip_want in ("74HC161", "74HC191") and sim_is_seq_ok and (passed_state_seqs or passed_periods):
+            sts_m = (sim.get("states") or []) if isinstance(sim, dict) else []
+            for rid_m in matching_ids:
+                vals_m = {str((st.get("regs") or {}).get(rid_m, "")) for st in sts_m if isinstance(st, dict)}
+                vals_m = {v for v in vals_m if v and "X" not in v and "Z" not in v}
+                if len(vals_m) >= 3:
+                    return True
+            return False
+        if not target_outs:
+            return False
+    else:
+        has_structured_targets = bool(eff_kinds & {"freq_div", "output_sequence", "output_vector_sequence", "shift_dir", "lamp_count", "counter_dir"})
+        lv_g = _import_logic_verifier()
+        req_div_g = [
+            lv_g._parse_exact_half_int_divisor((r.get("params") or {}).get("divisor"))[0]
+            for r in eff_reqs
+            if isinstance(r, dict) and r.get("kind") == "freq_div"
+        ]
+        req_div_g = [f for f in req_div_g if f is not None]
+        req_seq_g = [
+            str((r.get("params") or {}).get("expected") or "").strip().upper()
+            for r in eff_reqs
+            if isinstance(r, dict) and r.get("kind") == "output_sequence"
+        ]
+        for a in p_list:
+            at_l = str(a.get("type") or "").lower()
+            if has_structured_targets:
+                if at_l == "freq_div" and req_div_g:
+                    a_frac = lv_g._parse_exact_half_int_divisor(a.get("divisor", a.get("expected")))[0]
+                    if a_frac is not None and a_frac in req_div_g:
+                        _add_out(a.get("output"))
+                elif at_l == "output_sequence":
+                    exp_a = str(a.get("expected") or "").strip().upper()
+                    if any(_seq_matches_required(exp_a, rs) for rs in req_seq_g):
+                        _add_out(a.get("output"))
+                    elif req_div_g and callable(output_seq_div_checker):
+                        for df_req in req_div_g:
+                            div_arg = int(df_req) if df_req.denominator == 1 else float(df_req)
+                            if output_seq_div_checker(a, div_arg):
+                                _add_out(a.get("output"))
+                                break
+                elif at_l == "output_vector_sequence" and (eff_kinds & {"output_vector_sequence", "counter_dir", "shift_dir", "lamp_count", "lamp_pattern"}):
+                    for o in (a.get("outputs") or []):
+                        _add_out(o)
+                elif at_l == "truth_table_expr" and not has_structured_targets:
+                    _add_out(a.get("output"))
+            else:
+                if at_l in ("output_sequence", "freq_div", "truth_table_expr"):
+                    _add_out(a.get("output"))
+                elif at_l == "output_vector_sequence":
+                    for o in (a.get("outputs") or []):
+                        _add_out(o)
+                elif at_l == "truth_table_rows":
+                    for rr in (a.get("rows") or []):
+                        if isinstance(rr, dict):
+                            ro = rr.get("out") if isinstance(rr.get("out"), dict) else (rr.get("outputs") if isinstance(rr.get("outputs"), dict) else {})
+                            for k in ro.keys():
+                                _add_out(k)
+        if not target_outs and not has_structured_targets:
+            for o in (draft.get("outputs") or []):
+                if isinstance(o, dict) and o.get("name"):
+                    _add_out(o["name"])
+        if not target_outs:
+            return False
+
+    cone_comps, _ = _compute_active_output_cone(draft, target_outs)
+    active_matching = matching_ids & cone_comps
+    if not active_matching:
+        return False
+
+    def _reg_toggles(reg_ids: set[str]) -> bool:
+        if not isinstance(sim, dict) or not sim.get("ok"):
+            return False
+        sts = sim.get("states") or []
+        for rid in reg_ids:
+            vals = {str((st.get("regs") or {}).get(rid, "")) for st in sts if isinstance(st, dict)}
+            vals = {v for v in vals if v and "X" not in v and "Z" not in v}
+            if len(vals) >= 2:
+                return True
+        return False
+
+    def _comb_output_net_toggles(comp_ids: set[str]) -> bool:
+        if not isinstance(sim, dict) or not sim.get("ok"):
+            return False
+        try:
+            cn_loc = _import_simulator()._CompiledNetlist(draft)
+        except Exception:
+            return False
+        out_nets_loc: set[str] = set()
+        for cid in comp_ids:
+            comp = cn_loc.comps.get(cid) or {}
+            chip = cn_loc.comp_chips.get(cid) or {}
+            unit = str(comp.get("unit") or "A")
+            for pname, pm in (chip.get("units", {}).get(unit) or {}).items():
+                if pm.get("dir") in ("out", "inout"):
+                    nn = cn_loc.get_pin_net(cid, pname)
+                    if nn and nn not in ("VCC", "GND"):
+                        out_nets_loc.add(nn)
+        nt_loc = sim.get("net_traces") if isinstance(sim.get("net_traces"), dict) else {}
+        hc_nt_loc = sim.get("half_cycle_net_traces") if isinstance(sim.get("half_cycle_net_traces"), dict) else {}
+        for nn in out_nets_loc:
+            tr_val = hc_nt_loc.get(nn) or nt_loc.get(nn)
+            if isinstance(tr_val, str) and tr_val:
+                vals = {ch for ch in tr_val.upper() if ch in ("0", "1")}
+                if len(vals) >= 2:
+                    return True
+            elif isinstance(tr_val, list) and tr_val:
+                vals = {str(ch).upper() for ch in tr_val if str(ch).upper() in ("0", "1")}
+                if len(vals) >= 2:
+                    return True
+        return False
+
+    # P1-F: Sync mode forbids async ripple cascades between active FFs!
+    if req_sync_mode == "sync" and chip_want in _SEQ_ICS:
+        cascades_sync = [x for x in (ev_diag.get("async_cascades") or []) if isinstance(x, dict)]
+        if any(str(c.get("lsb_reg") or "") in active_matching and str(c.get("msb_reg") or "") in active_matching for c in cascades_sync):
+            return False
+
+    if eff_role == "async_counter":
+        if not sim_is_seq_ok:
+            return False
+        cascades = [x for x in (ev_diag.get("async_cascades") or []) if isinstance(x, dict)]
+        valid_cas = [
+            c for c in cascades
+            if str(c.get("lsb_reg") or "") in active_matching
+            and str(c.get("msb_reg") or "") in active_matching
+            and int(c.get("distinct_states") or 0) >= 2
+        ]
+        if not valid_cas:
+            return False
+        if isinstance(req_bw, int) and req_bw >= 2:
+            cas_regs = {str(c.get("lsb_reg") or "") for c in valid_cas} | {str(c.get("msb_reg") or "") for c in valid_cas}
+            if len(cas_regs) < req_bw:
+                return False
+    elif eff_role == "counter" and isinstance(req_bw, int) and req_bw >= 2 and chip_want == "74HC74":
+        if len(active_matching) < req_bw:
+            return False
+    elif eff_role == "freq_div":
+        if not sim_is_seq_ok:
+            return False
+        if chip_want in _SEQ_ICS:
+            if not _reg_toggles(active_matching):
+                return False
+        else:
+            if not _comb_output_net_toggles(active_matching):
+                return False
+    elif eff_role == "shift_register":
+        if not sim_is_seq_ok:
+            return False
+        if chip_want in _SEQ_ICS:
+            if (chip_want == "74HC74" and len(active_matching) < 2) or not _reg_toggles(active_matching):
+                return False
+        else:
+            if not _comb_output_net_toggles(active_matching):
+                return False
+    elif chip_want in _SEQ_ICS:
+        if not sim_is_seq_ok or not _reg_toggles(active_matching):
+            return False
+
+    # P0-E: Anti-double-inverter / identity buffer (and output-tacked single-inverter for freq_div) bypass guard
+    if chip_want not in _SEQ_ICS and _is_comb_identity_buffer_bypass(
+        draft,
+        sim,
+        active_matching,
+        target_outs,
+        reject_single_output_inverter=(eff_role == "freq_div"),
+    ):
+        return False
+
+    # Counterfactual causal sensitivity: reject masked/dummy logic (e.g. NAND(161.Q0, GND))!
+    return _device_causally_affects_target_outputs(draft, sim, active_matching, target_outs)
+
+
 def _evaluate_requirement_states(
     sess: dict[str, Any],
     draft: dict[str, Any],
     sim: dict[str, Any] | None,
     *,
     explicit_subtask_id: str = "",
+    frozen_subtask_id: str = "",
 ) -> dict[str, Any]:
     """Three-state requirement evaluator: VERIFIED / CONTRADICTED / UNVERIFIED.
 
-    R24.5 + R25 hardened:
-      - P0-01 + P1-01: Scoped contradiction ledger keyed by (task_epoch, scope_id, elec_fp).
-      - P0-02 + P1-02: Evaluates structural bistable_latch_checks AND positive RS debounce simulation proof.
-      - P0-03 + P1-03 + P1-04 + P1-05: Canonicalizes numbered outputs, checks LED A/K physical polarity,
-        enforces lamp_count width & cyclic wrap-around on shift_dir, and prioritizes unambiguous physical contradiction.
-      - Scheme B Task Layer: When >= 2 independent subtasks exist, scopes contradiction evaluation to the
-        active/matched subtask (preventing cross-subtask interference like up-counter vs down-counter) while
-        still reporting all unverified requirements across pending subtasks!
+    R27 hardened:
+      - Uses shared `_resolve_requirement_scope()` (consistent across classification, obligations, & gates).
+      - Physical bit-weight normalization for `counter_dir` positive certification (closes Codex P0-A).
+      - Explicit user `output_vector_sequence` contract verification & contradiction detection (closes Codex P0-B).
+      - Hardware functional-role verification (`required_structure`, `required_device`) — rejects idle/dummy chips!
     """
+    scope = _resolve_requirement_scope(
+        sess,
+        draft,
+        explicit_subtask_id=explicit_subtask_id,
+        frozen_subtask_id=frozen_subtask_id,
+    )
     reqs = sess.get("task_requirements") if isinstance(sess.get("task_requirements"), dict) else {}
     ext_reqs = [r for r in (reqs.get("extracted_requirements") or []) if isinstance(r, dict)]
-    subtasks = _get_session_subtasks(sess)
-    active_sub = _resolve_active_subtask(sess, draft, explicit_subtask_id=explicit_subtask_id) if len(subtasks) >= 2 else None
-    scope_id = str(active_sub.get("id") or "global") if isinstance(active_sub, dict) else "global"
+    subtasks = scope["subtasks"]
+    active_sub = scope["active_subtask"]
+    scope_id = scope["scope_id"]
     scoped_req_ids: set[str] | None = None
     if isinstance(active_sub, dict):
-        active_reqs_list = [r for r in (active_sub.get("requirements") or []) if isinstance(r, dict) and r.get("id")]
+        # P0-06: Strictly scope evaluation to active subtask + global requirements (NO cross-subtask merging!)
+        active_reqs_list = [r for r in (scope["effective_requirements"] or []) if isinstance(r, dict) and r.get("id")]
         scoped_req_ids = {str(r["id"]) for r in active_reqs_list}
-        active_kinds = {str(r.get("kind") or "") for r in active_reqs_list}
-        # If not explicitly pinned to a single subtask, also evaluate non-conflicting requirements from other
-        # pending subtasks (so a combined board with BOTH a broken RS latch AND a broken counter catches BOTH,
-        # while opposing subtasks like counter_dir:up vs counter_dir:down or shift_dir:right vs left NEVER cross-contradict!).
-        if not explicit_subtask_id:
-            _EXCLUSIVE_KINDS = {"counter_dir", "shift_dir", "freq_div", "modulus", "lamp_count", "lamp_pattern", "output_sequence"}
-            seen_excl_kinds = active_kinds & _EXCLUSIVE_KINDS
-            for other_st in subtasks:
-                if other_st.get("status") == "completed" or other_st.get("id") == active_sub.get("id"):
-                    continue
-                for r_o in (other_st.get("requirements") or []):
-                    if not isinstance(r_o, dict) or not r_o.get("id"):
-                        continue
-                    okind = str(r_o.get("kind") or "")
-                    if okind in _EXCLUSIVE_KINDS and okind in seen_excl_kinds:
-                        continue
-                    scoped_req_ids.add(str(r_o["id"]))
-                    if okind in _EXCLUSIVE_KINDS:
-                        seen_excl_kinds.add(okind)
     if not ext_reqs and not (isinstance(active_sub, dict) and active_sub.get("requirements")):
         return {"verified": [], "contradicted": [], "unverified": [], "items": [], "scope_id": scope_id, "active_subtask": active_sub}
+    if isinstance(active_sub, dict) and scope.get("effective_requirements"):
+        eff_by_id = {str(r.get("id") or ""): r for r in scope["effective_requirements"] if isinstance(r, dict) and r.get("id")}
+        ext_reqs = [eff_by_id.get(str(r.get("id") or ""), r) for r in ext_reqs]
+        existing_ids = {str(r.get("id") or "") for r in ext_reqs}
+        for rid_e, r_e in eff_by_id.items():
+            if rid_e not in existing_ids:
+                ext_reqs.append(r_e)
     elec_fp = _canonical_netlist_fp(draft)
+    cur_board_ep_ev = max(0, _safe_int(sess.get("board_epoch"), 0))
     persisted_map = _get_persisted_contradictions(sess, elec_fp, scope_id)
     tier = _get_validation_tier(sess, draft)
     raw_va_entries = (sess.get("verified_assertions_by_fp") or {}).get(elec_fp) or []
     passed_entries: list[dict[str, Any]] = []
     for entry in raw_va_entries:
         if isinstance(entry, dict) and isinstance(entry.get("assertion"), dict):
+            # P1-02: Enforce scoped positive evidence cache (board_epoch + scope_id)
+            e_be = entry.get("board_epoch")
+            e_sc = entry.get("scope_id")
+            if e_be is not None or e_sc is not None:
+                if int(e_be or 0) != cur_board_ep_ev or str(e_sc or "global") != scope_id:
+                    continue
+            elif scope["is_multi_subtask"] and cur_board_ep_ev > 0:
+                continue
             passed_entries.append(entry)
         elif isinstance(entry, dict) and entry.get("type"):
-            passed_entries.append({"assertion": entry, "result": {}, "run_epoch": 0})
+            if not (scope["is_multi_subtask"] and cur_board_ep_ev > 0):
+                passed_entries.append({"assertion": entry, "result": {}, "run_epoch": 0})
     passed_list = [e["assertion"] for e in passed_entries]
     ver_seq_ev = [
-        ev for ev in ((sess.get("verified_output_sequence_evidence") or {}).get(elec_fp) or [])
-        if isinstance(ev, dict)
+        ev for ev in _get_scoped_pos_list(sess.get("verified_output_sequence_evidence"), sess, elec_fp, scope_id, is_multi=scope["is_multi_subtask"])
+        if isinstance(ev, dict) and (
+            (ev.get("board_epoch") is None and ev.get("scope_id") is None and not (scope["is_multi_subtask"] and cur_board_ep_ev > 0))
+            or (int(ev.get("board_epoch") or 0) == cur_board_ep_ev and str(ev.get("scope_id") or "global") == scope_id)
+        )
     ]
-    ver_seqs = [str(x).strip().upper() for x in ((sess.get("verified_output_sequences") or {}).get(elec_fp) or []) if str(x).strip()]
-    ver_ss = (sess.get("verified_self_start") or {}).get(elec_fp) is True
+    ver_seqs = [str(x).strip().upper() for x in _get_scoped_pos_list(sess.get("verified_output_sequences"), sess, elec_fp, scope_id, is_multi=scope["is_multi_subtask"]) if str(x).strip()]
+    ver_ss = _get_scoped_self_start(sess.get("verified_self_start"), sess, elec_fp, scope_id, is_multi=scope["is_multi_subtask"]) is True
     obs = (sim.get("observables") or {}) if isinstance(sim, dict) else {}
     comps = [c for c in (draft.get("components") or []) if isinstance(c, dict)]
     ev_diag = (sim.get("event_diagnostics") or {}) if isinstance(sim, dict) else {}
@@ -2888,7 +4200,7 @@ def _evaluate_requirement_states(
     )
 
     out_seqs_by_epoch: dict[int, list[tuple[str, str, list[int]]]] = {}
-    passed_vec_seqs: list[tuple[list[str], list[str], bool]] = []
+    passed_vec_seqs: list[tuple[list[str], list[str], bool, dict[str, int]]] = []
     for e in passed_entries:
         a = e["assertion"]
         at_l = str(a.get("type") or "").lower()
@@ -2911,12 +4223,21 @@ def _evaluate_requirement_states(
             and isinstance(a.get("expected"), list)
             and str(a.get("resolution") or "cycle").strip().lower() == "cycle"
             and str(a.get("sampling") or "contiguous").strip().lower() == "contiguous"
-            and not a.get("when_inputs")
         ):
             outs_u = [str(o).strip().upper() for o in a["outputs"] if str(o).strip()]
             vecs_u = [str(v).strip().upper() for v in a["expected"] if str(v).strip()]
-            if len(outs_u) >= 2 and vecs_u and all(len(v) == len(outs_u) and all(ch in "01" for ch in v) for v in vecs_u):
-                passed_vec_seqs.append((outs_u, vecs_u, bool(a.get("cycle", True))))
+            raw_wi = a.get("when_inputs") if isinstance(a.get("when_inputs"), dict) else {}
+            wi_norm_a: dict[str, int] = {}
+            wi_ok = True
+            for wk, wv in raw_wi.items():
+                if isinstance(wv, int) and not isinstance(wv, bool) and wv in (0, 1):
+                    wi_norm_a[str(wk).strip().upper()] = int(wv)
+                elif isinstance(wv, str) and wv.strip() in ("0", "1"):
+                    wi_norm_a[str(wk).strip().upper()] = int(wv.strip())
+                else:
+                    wi_ok = False
+            if wi_ok and len(outs_u) >= 2 and vecs_u and all(len(v) == len(outs_u) and all(ch in "01" for ch in v) for v in vecs_u):
+                passed_vec_seqs.append((outs_u, vecs_u, bool(a.get("cycle", True)), wi_norm_a))
 
     def _output_seq_proves_uniform_freq_div(a_obj: dict[str, Any], div_target: int | float) -> bool:
         """Strictly verify whether a passing output_sequence AND the full actual half-cycle waveform prove UNIFORM division."""
@@ -2994,6 +4315,8 @@ def _evaluate_requirement_states(
                         if nm_n and nm_n not in ("VCC", "GND"):
                             led_nets.add(nm_n)
     led_pol_by_net = _get_led_active_polarities(draft)
+    # Include the driven side of a series resistor, not just the LED pin net.
+    led_nets.update(led_pol_by_net)
     out_to_net_u = {
         str(o.get("name") or "").strip().upper(): str(o.get("net") or o.get("name") or "").strip().upper()
         for o in (draft.get("outputs") or [])
@@ -3008,11 +4331,11 @@ def _evaluate_requirement_states(
 
     # Track requirements already covered by completed subtasks
     completed_sub_req_ids: set[str] = set()
+    archived_only = bool(subtasks and not comps and all(st.get("status") == "completed" for st in subtasks))
     for st in subtasks:
         if st.get("status") == "completed":
-            for sr in (st.get("requirements") or []):
-                if isinstance(sr, dict) and sr.get("id"):
-                    completed_sub_req_ids.add(str(sr["id"]))
+            # Archival is not proof that every requirement on this board passed.
+            completed_sub_req_ids.update(st.get("verified_requirement_ids") or [])
 
     verified: list[str] = []
     contradicted: list[dict[str, Any]] = []
@@ -3037,7 +4360,7 @@ def _evaluate_requirement_states(
         kind = str(item.get("kind") or "")
         lbl = str(item.get("label") or kind)
         params = item.get("params") if isinstance(item.get("params"), dict) else {}
-        in_active_scope = (scoped_req_ids is None) or (rid in scoped_req_ids)
+        in_active_scope = not archived_only and ((scoped_req_ids is None) or (rid in scoped_req_ids))
         if not in_active_scope:
             if rid in completed_sub_req_ids:
                 verified.append(lbl)
@@ -3055,13 +4378,23 @@ def _evaluate_requirement_states(
             req_wi = params.get("when_inputs") if isinstance(params.get("when_inputs"), dict) else None
             if req_wi:
                 req_wi_u = {str(k).strip().upper(): int(v) for k, v in req_wi.items()}
-                for ev in ver_seq_ev:
-                    ev_wi = ev.get("when_inputs") if isinstance(ev.get("when_inputs"), dict) else {}
-                    ev_wi_u = {str(k).strip().upper(): int(v) for k, v in ev_wi.items() if isinstance(v, int)}
-                    ev_seq = str(ev.get("expected") or "").strip().upper()
-                    if ev_wi_u == req_wi_u and _seq_matches_required(ev_seq, exp_s):
-                        is_ver = True
-                        break
+                draft_in_names_os = {
+                    str(inp.get("name") or "").strip().upper()
+                    for inp in (draft.get("inputs") or [])
+                    if isinstance(inp, dict) and inp.get("name")
+                }
+                if all(k in draft_in_names_os for k in req_wi_u):
+                    for ev in ver_seq_ev:
+                        ev_wi = ev.get("when_inputs") if isinstance(ev.get("when_inputs"), dict) else {}
+                        ev_wi_u = {str(k).strip().upper(): int(v) for k, v in ev_wi.items() if isinstance(v, int)}
+                        ev_obs_c = ev.get("observed_const_inputs") if isinstance(ev.get("observed_const_inputs"), dict) else {}
+                        ev_obs_u = {str(k).strip().upper(): int(v) for k, v in ev_obs_c.items() if isinstance(v, int)}
+                        ev_seq = str(ev.get("expected") or "").strip().upper()
+                        if not _seq_matches_required(ev_seq, exp_s):
+                            continue
+                        if ev_wi_u == req_wi_u or (not ev_wi_u and all(ev_obs_u.get(k) == v for k, v in req_wi_u.items())):
+                            is_ver = True
+                            break
             else:
                 is_ver = bool(exp_s and any(_seq_matches_required(vc, exp_s) for vc in ver_seqs))
         elif kind == "self_start":
@@ -3129,12 +4462,12 @@ def _evaluate_requirement_states(
                         if (not has_msi_counter) or (str(c.get("output_polarity") or "unobserved") not in ("unobserved", "mixed"))
                     ]
                     if scoped_cascades:
-                        has_matching_c = any(_c_eff_dir(c) == d_want for c in scoped_cascades)
                         opp_cascades = [
                             c for c in scoped_cascades
                             if _c_eff_dir(c) == opp_dir and _c_has_sustained_ev(c)
                         ]
-                        if (not has_matching_c) and opp_cascades and len(opp_cascades) == len(scoped_cascades):
+                        # P0-04: ANY edge running in the opposite direction is a contradiction (never masked by a lower correct edge!)
+                        if opp_cascades:
                             c0 = opp_cascades[0]
                             contra_info = {
                                 "id": rid,
@@ -3152,24 +4485,108 @@ def _evaluate_requirement_states(
                             }
             if contra_info is None and tier == "SPEC_PASS" and d_want in ("up", "down"):
                 want_step = 1 if d_want == "up" else -1
-                cand_seqs: list[tuple[list[str], bool]] = list(passed_state_seqs) + [
-                    (vecs_u, cyc_v) for _, vecs_u, cyc_v in passed_vec_seqs
-                ]
-                for ss_l, ss_cyc in cand_seqs:
-                    if len(ss_l) >= 4 and all(all(ch in "01" for ch in st) for st in ss_l):
-                        w = len(ss_l[0])
-                        if w >= 2 and all(len(st) == w for st in ss_l):
-                            nums = [int(st, 2) for st in ss_l]
-                            mod_n = 1 << w
-                            step_ok = all((nums[i + 1] - nums[i]) % mod_n == (want_step % mod_n) for i in range(len(nums) - 1))
-                            wrap_ok = ss_cyc or ((nums[0] - nums[-1]) % mod_n == (want_step % mod_n))
-                            if step_ok and wrap_ok and len(set(nums)) == min(mod_n, len(nums)):
-                                is_ver = True
-                                break
+                weights_info = _resolve_physical_counter_weights(draft, sim)
+                cascades_pos = [x for x in (ev_diag.get("async_cascades") or []) if isinstance(x, dict)]
+                # P0-04: Require ALL observed async cascade edges to agree with d_want (no mixed/opposite edge allowed!)
+                phys_agree = True
+                if cascades_pos:
+                    def _c_eff_dir_p(c_obj: dict[str, Any]) -> str:
+                        pol_c = str(c_obj.get("output_polarity") or "unobserved")
+                        if pol_c == "both":
+                            if c_obj.get("q_direction") == d_want or c_obj.get("qn_direction") == d_want:
+                                return d_want
+                            return "ambiguous_both"
+                        if pol_c == "mixed":
+                            return "mixed"
+                        return str(c_obj.get("external_observed_direction") or c_obj.get("observed_direction") or "")
+                    phys_agree = all(
+                        _c_eff_dir_p(c) == d_want
+                        and int(c.get("valid_transitions") or 0) >= 3
+                        and int(c.get("distinct_states") or 0) >= 3
+                        for c in cascades_pos
+                    )
+                if phys_agree:
+                    all_qn_pol = bool(cascades_pos) and all(str(c.get("output_polarity") or "") == "Q_N" for c in cascades_pos)
+                    scope_eff_reqs = scope.get("effective_requirements") or ext_reqs
+                    target_mods = [
+                        int((r.get("params") or {}).get("modulus") or 0)
+                        for r in scope_eff_reqs
+                        if isinstance(r, dict) and r.get("kind") == "modulus" and int((r.get("params") or {}).get("modulus") or 0) >= 2
+                    ]
+                    sim_period_obs = (sim.get("cycle_info") or {}).get("period") if isinstance(sim, dict) else None
+                    norm_cands: list[tuple[list[str], str]] = []
+                    for outs_u, vecs_u, _cyc_v, wi_norm_v in passed_vec_seqs:
+                        if wi_norm_v:
+                            continue
+                        nv = _normalize_counter_vector_to_msb_first(draft, sim, outs_u, vecs_u, weights_info=weights_info)
+                        if nv is not None:
+                            ck = (weights_info.get("chains") or {}).get(nv[1], {}).get("kind", "")
+                            norm_cands.append((nv[0], ck))
+                        elif not weights_info.get("has_counter_topology"):
+                            norm_cands.append((vecs_u, ""))
+                    for ss_l, _ss_cyc in passed_state_seqs:
+                        ns = _normalize_state_seq_to_msb_first(draft, sim, ss_l, weights_info=weights_info)
+                        if ns is not None:
+                            ck = (weights_info.get("chains") or {}).get(ns[1], {}).get("kind", "")
+                            norm_states = ns[0]
+                            # P1-04: Complement internal Q state_sequence when external outputs are all Q_N!
+                            if all_qn_pol and ck == "async_74hc74":
+                                norm_states = ["".join("1" if ch == "0" else "0" for ch in st) for st in norm_states]
+                            norm_cands.append((norm_states, ck))
+                        elif not weights_info.get("has_counter_topology"):
+                            norm_cands.append((ss_l, ""))
+                    req_bw_cd = params.get("bit_width")
+                    for ss_l, chain_kind in norm_cands:
+                        if len(ss_l) >= 3 and all(all(ch in "01" for ch in st) for st in ss_l):
+                            w = len(ss_l[0])
+                            if w >= 2 and all(len(st) == w for st in ss_l):
+                                if isinstance(req_bw_cd, int) and req_bw_cd >= 2 and w != req_bw_cd:
+                                    continue
+                                nums = [int(st, 2) for st in ss_l]
+                                span = len(nums)
+                                lo, hi = min(nums), max(nums)
+                                if len(set(nums)) != span or set(nums) != set(range(lo, hi + 1)):
+                                    continue
+                                if target_mods:
+                                    if span not in target_mods:
+                                        continue
+                                elif chain_kind == "async_74hc74":
+                                    if span != (1 << w):
+                                        continue
+                                else:
+                                    # P1-04: Allow mod-N MSI counters (e.g. 74HC161 mod-5: 0..4) matching real sim period!
+                                    if span < 3 or (isinstance(sim_period_obs, int) and sim_period_obs > 0 and sim_period_obs != span):
+                                        continue
+                                    if span != (1 << w) and not isinstance(sim_period_obs, int):
+                                        continue
+                                step_ok = all((nums[i + 1] - nums[i]) == want_step for i in range(span - 1))
+                                if not step_ok:
+                                    # Allow a single cyclic wrap-around inside nums (rotated cycle)
+                                    wrap_hits = 0
+                                    seq_ok = True
+                                    for i in range(span):
+                                        a_v, b_v = nums[i], nums[(i + 1) % span]
+                                        if (b_v - a_v) == want_step:
+                                            continue
+                                        if (d_want == "up" and a_v == hi and b_v == lo) or (d_want == "down" and a_v == lo and b_v == hi):
+                                            wrap_hits += 1
+                                        else:
+                                            seq_ok = False
+                                            break
+                                    if seq_ok and wrap_hits == 1:
+                                        is_ver = True
+                                        break
+                                else:
+                                    wrap_ok = (d_want == "up" and nums[-1] == hi and nums[0] == lo) or (d_want == "down" and nums[-1] == lo and nums[0] == hi)
+                                    if wrap_ok:
+                                        is_ver = True
+                                        break
         elif kind == "lamp_count":
             k_need = int(params.get("count") or 0)
             if k_need >= 2 and tier == "SPEC_PASS" and led_cnt >= k_need:
-                for outs_u, _, _ in passed_vec_seqs:
+                for outs_u, _, _, wi_norm_v in passed_vec_seqs:
+                    if wi_norm_v:
+                        continue
                     bound_nets = {out_to_net_u.get(onm, onm) for onm in outs_u if (out_to_net_u.get(onm, onm) in led_nets)}
                     if len(bound_nets) >= k_need:
                         is_ver = True
@@ -3188,7 +4605,9 @@ def _evaluate_requirement_states(
             off_c = int(params.get("off") or 0)
             tot_c = on_c + off_c
             if tot_c >= 2 and tier == "SPEC_PASS":
-                for outs_u, vecs_u, _ in passed_vec_seqs:
+                for outs_u, vecs_u, _, wi_norm_v in passed_vec_seqs:
+                    if wi_norm_v:
+                        continue
                     phys_nets = {out_to_net_u.get(o, o) for o in outs_u}
                     led_ok = (not led_nets) or all(out_to_net_u.get(o, o) in led_nets for o in outs_u)
                     if led_ok and len(phys_nets) == tot_c and len(outs_u) == tot_c and len(vecs_u) >= tot_c and len(set(vecs_u)) >= 2:
@@ -3256,7 +4675,9 @@ def _evaluate_requirement_states(
                         }
             # Positive VERIFIED: require width matching lamp_count (if specified), canonical port order, AND cyclic wrap-around!
             if contra_info is None and tier == "SPEC_PASS" and s_dir in ("right", "left"):
-                for outs_u, vecs_u, cyc_v in passed_vec_seqs:
+                for outs_u, vecs_u, cyc_v, wi_norm_v in passed_vec_seqs:
+                    if wi_norm_v:
+                        continue
                     if len(outs_u) < 3 or len(vecs_u) < len(outs_u) or len(set(vecs_u)) < 2:
                         continue
                     if req_lamp_counts and len(outs_u) not in req_lamp_counts:
@@ -3322,6 +4743,185 @@ def _evaluate_requirement_states(
                     db_res = sim_mod_db.verify_rs_debounce_latch(draft)
                     if isinstance(db_res, dict) and db_res.get("verified"):
                         is_ver = True
+        elif kind == "output_vector_sequence":
+            req_outs = [str(o).strip().upper() for o in (params.get("outputs") or []) if str(o).strip()]
+            req_exp = [str(v).strip().upper() for v in (params.get("expected") or []) if str(v).strip()]
+            ordered = bool(params.get("ordered") and req_outs)
+            cyclic_req = bool(params.get("cyclic", True))
+            def _min_cyclic_period(seq_vs: list[str]) -> int:
+                # True cyclic period MUST divide len(seq_vs) (prevents 6-state '00,01,10,11,00,01' collapsing to period 4!)
+                n_s = len(seq_vs)
+                if n_s <= 1:
+                    return n_s
+                for p in range(1, n_s + 1):
+                    if n_s % p == 0 and all(seq_vs[i] == seq_vs[i % p] for i in range(n_s)):
+                        return p
+                return n_s
+
+            def _min_obs_period(tail_vs: list[str]) -> int:
+                n_s = len(tail_vs)
+                if n_s <= 1:
+                    return n_s
+                for p in range(1, n_s // 2 + 1):
+                    if all(tail_vs[i] == tail_vs[i % p] for i in range(n_s)):
+                        return p
+                return n_s
+
+            def _vec_list_matches_strict(cand_vs: list[str], target_vs: list[str], *, allow_rot: bool) -> bool:
+                if not cand_vs or not target_vs:
+                    return False
+                if not allow_rot:
+                    return cand_vs == target_vs
+                # P0-03: Strict full-period equivalence (NO substring/superset bypass!)
+                p_tgt = _min_cyclic_period(target_vs)
+                p_cnd = _min_cyclic_period(cand_vs)
+                if p_cnd != p_tgt:
+                    return False
+                t_base = target_vs[:p_tgt]
+                c_base = cand_vs[:p_cnd]
+                return any(c_base[k:] + c_base[:k] == t_base for k in range(p_tgt))
+
+            def _obs_period_matches(outs_check: list[str], target_vs: list[str], when_inputs_chk: dict[str, int] | None = None) -> bool:
+                # P0-B: Fail-closed — short observation windows MUST NOT spoof a cyclic vector period!
+                if not (sim_is_seq_ok and isinstance(sim, dict)):
+                    return False
+                seqs_u = {str(k).strip().upper(): str(v or "").strip().upper() for k, v in (sim.get("sequences") or {}).items()}
+                if not all(o in seqs_u for o in outs_check):
+                    return False
+                min_l = min(len(seqs_u[o]) for o in outs_check)
+                p_tgt = _min_cyclic_period(target_vs)
+                obs_v_all = ["".join(seqs_u[o][t] for o in outs_check) for t in range(min_l)]
+                if when_inputs_chk:
+                    run_sts = [st for st in (sim.get("states") or []) if isinstance(st, dict) and st.get("phase") == "run"]
+                    if not run_sts:
+                        run_sts = [st for st in (sim.get("states") or []) if isinstance(st, dict)]
+                    # Find longest contiguous run where all when_inputs match
+                    best_run: list[str] = []
+                    cur_run: list[str] = []
+                    for idx_t in range(min(len(obs_v_all), len(run_sts))):
+                        in_map_u = {str(k).strip().upper(): v for k, v in (run_sts[idx_t].get("inputs") or {}).items()}
+                        if all(in_map_u.get(k) == v for k, v in when_inputs_chk.items()):
+                            cur_run.append(obs_v_all[idx_t])
+                        else:
+                            if len(cur_run) > len(best_run):
+                                best_run = cur_run
+                            cur_run = []
+                    if len(cur_run) > len(best_run):
+                        best_run = cur_run
+                    obs_v = best_run
+                else:
+                    obs_v = obs_v_all
+                if len(obs_v) < 2 * p_tgt:
+                    return False
+                if any(any(ch not in "01" for ch in v) for v in obs_v):
+                    return False
+                tail_start = max(0, len(obs_v) - max(2 * p_tgt, 8))
+                tail = obs_v[tail_start:]
+                p_obs = _min_obs_period(tail)
+                if p_obs != p_tgt:
+                    return False
+                t_base = target_vs[:p_tgt]
+                o_base = tail[:p_obs]
+                return any(o_base[k:] + o_base[:k] == t_base for k in range(p_tgt))
+
+            raw_req_wi = params.get("when_inputs") if isinstance(params.get("when_inputs"), dict) else {}
+            req_wi_vec = {str(k).strip().upper(): int(v) for k, v in raw_req_wi.items() if isinstance(v, int)}
+            draft_in_names_u = {str(inp.get("name") or "").strip().upper() for inp in (draft.get("inputs") or []) if isinstance(inp, dict) and inp.get("name")}
+            req_wi_present = all(k in draft_in_names_u for k in req_wi_vec)
+
+            # P0-03/P0-C: NEVER substitute internal `state_sequence` for external `output_vector_sequence` or drop missing conditional inputs!
+            if tier == "SPEC_PASS" and req_exp and req_wi_present:
+                for outs_u, vecs_u, cyc_v, wi_norm_v in passed_vec_seqs:
+                    if wi_norm_v != req_wi_vec:
+                        continue
+                    if ordered:
+                        if outs_u != req_outs:
+                            continue
+                    elif len(outs_u) != len(req_exp[0]):
+                        continue
+                    if cyclic_req:
+                        if not cyc_v:
+                            continue
+                        if _vec_list_matches_strict(vecs_u, req_exp, allow_rot=True) and _obs_period_matches(outs_u, req_exp, req_wi_vec or None):
+                            is_ver = True
+                            break
+                    else:
+                        if cyc_v:
+                            continue
+                        if _vec_list_matches_strict(vecs_u, req_exp, allow_rot=False):
+                            is_ver = True
+                            break
+            # Contradiction detection when ordered outputs exist and simulation ran long enough
+            if (not is_ver) and (not req_wi_vec) and ordered and sim_is_seq_ok and isinstance(sim, dict):
+                seqs_map_u = {str(k).strip().upper(): str(v or "").strip().upper() for k, v in (sim.get("sequences") or {}).items()}
+                if all(o in seqs_map_u for o in req_outs):
+                    min_l = min(len(seqs_map_u[o]) for o in req_outs)
+                    if min_l >= max(2 * len(req_exp), 8):
+                        obs_vecs = ["".join(seqs_map_u[o][t] for o in req_outs) for t in range(min_l)]
+                        if all(all(ch in "01" for ch in v) for v in obs_vecs):
+                            # Check whether target sequence ever appears (with rotation allowed when cyclic)
+                            doubled_req = (req_exp + req_exp) if cyclic_req else req_exp
+                            rot_ok = False
+                            for r_i in range(len(req_exp) if cyclic_req else 1):
+                                pat_r = doubled_req[r_i:r_i + len(req_exp)]
+                                if any(obs_vecs[t:t + len(pat_r)] == pat_r for t in range(len(obs_vecs) - len(pat_r) + 1)):
+                                    rot_ok = True
+                                    break
+                            if not rot_ok:
+                                contra_info = {
+                                    "id": rid,
+                                    "kind": kind,
+                                    "label": lbl,
+                                    "code": "OUTPUT_VECTOR_CONTRADICTION",
+                                    "reason": (
+                                        f"用户明确要求按 {req_outs} 顺序输出 {'→'.join(req_exp)}"
+                                        f"{' 循环' if cyclic_req else ''}，但实测输出向量为 {obs_vecs[:8]}"
+                                    ),
+                                    "evidence": {"outputs": req_outs, "expected": req_exp, "observed": obs_vecs[:12]},
+                                }
+        elif kind == "required_structure":
+            struct_nm = str(params.get("structure") or "")
+            allowed_ch = {str(x).upper() for x in (params.get("allowed_chips") or ["74HC00", "74HC01", "74HC03"])}
+            if struct_nm == "nand_rs_latch" and sim_erc_ok:
+                db_rs = _import_simulator().verify_rs_debounce_latch(draft)
+                if isinstance(db_rs, dict) and db_rs.get("verified"):
+                    comp_chip_map = {str(c.get("id") or ""): str(c.get("chip") or "").upper() for c in comps if c.get("id")}
+                    g_ids = [str(g) for g in (db_rs.get("gates") or [])]
+                    if g_ids and all(comp_chip_map.get(g) in allowed_ch for g in g_ids):
+                        is_ver = True
+        elif kind == "required_device":
+            req_chip = str(params.get("chip") or "").upper()
+            req_role = str(params.get("role") or "general")
+            scope_eff_rd = scope.get("effective_requirements") or ext_reqs
+            is_ver = _verify_device_functional_participation(
+                draft,
+                sim,
+                req_chip,
+                req_role,
+                ev_diag,
+                sim_erc_ok=sim_erc_ok,
+                sim_is_seq_ok=sim_is_seq_ok,
+                passed_list=passed_list,
+                scope_eff_reqs=scope_eff_rd,
+                passed_state_seqs=passed_state_seqs,
+                passed_periods=passed_periods,
+                req_params=params,
+                output_seq_div_checker=_output_seq_proves_uniform_freq_div,
+            )
+        elif kind == "forbidden_device":
+            forbid_ch = str(params.get("chip") or "").upper()
+            bad_ids = [str(c.get("id") or "") for c in comps if str(c.get("chip") or "").upper() == forbid_ch]
+            if bad_ids:
+                contra_info = {
+                    "id": rid,
+                    "kind": kind,
+                    "label": lbl,
+                    "code": "FORBIDDEN_DEVICE_USED",
+                    "reason": f"需求明确禁止使用 {forbid_ch}，但当前网表仍包含 {bad_ids}",
+                    "evidence": {"chip": forbid_ch, "component_ids": bad_ids},
+                }
+            elif sim_erc_ok:
+                is_ver = True
         elif kind == "clause_text":
             is_ver = False
 
@@ -3520,10 +5120,43 @@ def _simulation_vector_layout(arguments: dict[str, Any]) -> str:
 
 
 def _canonical_assertion_sig(raw_a: dict[str, Any]) -> str:
-    """Build a canonical obligation signature, normalizing output_sequence condition bits & defaults."""
+    """Build a canonical obligation signature, normalizing defaults for output_sequence, output_vector_sequence, and state_sequence."""
     if not isinstance(raw_a, dict):
         return json.dumps(raw_a, sort_keys=True, ensure_ascii=False)
     atype = str(raw_a.get("type") or "").strip().lower()
+    if atype == "state_sequence":
+        norm_s: dict[str, Any] = dict(raw_a)
+        norm_s["type"] = "state_sequence"
+        if isinstance(norm_s.get("expected"), list):
+            norm_s["expected"] = [str(x).strip().upper() for x in norm_s["expected"]]
+        norm_s["cycle"] = bool(norm_s.get("cycle", True))
+        return json.dumps(norm_s, sort_keys=True, ensure_ascii=False)
+    if atype == "output_vector_sequence":
+        lv_mod = _import_logic_verifier()
+        norm_v: dict[str, Any] = dict(raw_a)
+        norm_v["type"] = "output_vector_sequence"
+        # Preserve exact column order in `outputs` (NEVER sort outputs without transforming vector columns!)
+        if isinstance(norm_v.get("outputs"), list):
+            norm_v["outputs"] = [str(o).strip().upper() for o in norm_v["outputs"]]
+        if isinstance(norm_v.get("expected"), list):
+            norm_v["expected"] = [str(v).strip().upper() for v in norm_v["expected"]]
+        norm_v["cycle"] = bool(norm_v.get("cycle", True))
+        norm_v["contains"] = bool(norm_v.get("contains", True))
+        raw_off_v = norm_v.get("offset", 0)
+        if type(raw_off_v) is int and raw_off_v >= 0:
+            norm_v["offset"] = raw_off_v
+        raw_sm_v = norm_v.get("sampling", "contiguous")
+        if isinstance(raw_sm_v, str) and raw_sm_v.strip().lower() in ("contiguous", "filtered"):
+            norm_v["sampling"] = raw_sm_v.strip().lower()
+        raw_res_v = norm_v.get("resolution", "cycle")
+        if isinstance(raw_res_v, str) and raw_res_v.strip().lower() in ("cycle", "half_cycle"):
+            norm_v["resolution"] = raw_res_v.strip().lower()
+        if isinstance(norm_v.get("when_inputs"), dict) and norm_v["when_inputs"]:
+            try:
+                norm_v["when_inputs"] = lv_mod.canonicalize_when_inputs(norm_v["when_inputs"])
+            except ValueError:
+                pass
+        return json.dumps(norm_v, sort_keys=True, ensure_ascii=False)
     if atype != "output_sequence":
         return json.dumps(raw_a, sort_keys=True, ensure_ascii=False)
     lv_mod = _import_logic_verifier()
@@ -3551,11 +5184,120 @@ def _canonical_assertion_sig(raw_a: dict[str, Any]) -> str:
     return json.dumps(norm, sort_keys=True, ensure_ascii=False)
 
 
+def _normalize_session_obligations(
+    session_obligations: list[dict[str, Any]],
+    failed_asserts_map: dict[str, list[str]],
+) -> tuple[list[dict[str, Any]], dict[str, list[str]]]:
+    """Migrate legacy unnormalized JSON signatures in obligations & failed_spec_assertions (closes P1-03)."""
+    sig_remap: dict[str, str] = {}
+    out_obs: list[dict[str, Any]] = []
+    seen_ob_by_sig: dict[str, dict[str, Any]] = {}
+    for ob in session_obligations:
+        if not isinstance(ob, dict):
+            continue
+        ast = ob.get("assertion")
+        old_sig = str(ob.get("sig") or "")
+        if isinstance(ast, dict):
+            can_sig = _canonical_assertion_sig(ast)
+            if old_sig and can_sig and old_sig != can_sig:
+                sig_remap[old_sig] = can_sig
+            if can_sig in seen_ob_by_sig:
+                prev = seen_ob_by_sig[can_sig]
+                prev["min_cycles"] = max(int(prev.get("min_cycles") or 0), int(ob.get("min_cycles") or 0))
+                if int(ob.get("observed_period") or 0) > int(prev.get("observed_period") or 0):
+                    prev["observed_period"] = int(ob["observed_period"])
+                continue
+            ob_copy = dict(ob)
+            ob_copy["sig"] = can_sig
+            seen_ob_by_sig[can_sig] = ob_copy
+            out_obs.append(ob_copy)
+        else:
+            out_obs.append(ob)
+
+    out_map: dict[str, list[str]] = {}
+    for fp_k, sig_list in (failed_asserts_map or {}).items():
+        if not isinstance(sig_list, list):
+            continue
+        new_list: list[str] = []
+        for s_raw in sig_list:
+            s_cur = sig_remap.get(str(s_raw), str(s_raw))
+            if s_cur == str(s_raw):
+                try:
+                    po = json.loads(str(s_raw))
+                except Exception:
+                    po = None
+                if isinstance(po, dict):
+                    s_cur = _canonical_assertion_sig(po)
+            if s_cur not in new_list:
+                new_list.append(s_cur)
+        if new_list:
+            out_map[str(fp_k)] = new_list
+    return out_obs, out_map
+
+
+def _pos_evidence_key(
+    sess: dict[str, Any] | None,
+    elec_fp: str,
+    scope_id: str = "global",
+    board_epoch: int | None = None,
+) -> str:
+    """Scope- and board_epoch-isolated key for positive evidence caches (P1-B)."""
+    b_ep = max(0, _safe_int((sess or {}).get("board_epoch"), 0)) if board_epoch is None else max(0, int(board_epoch))
+    sc = str(scope_id or "global").strip() or "global"
+    return f"b{b_ep}|{sc}|{elec_fp}"
+
+
+def _get_scoped_pos_list(
+    cmap: Any,
+    sess: dict[str, Any] | None,
+    elec_fp: str,
+    scope_id: str = "",
+    *,
+    is_multi: bool | None = None,
+) -> list[Any]:
+    if not isinstance(cmap, dict) or not elec_fp:
+        return []
+    sc = scope_id or _resolve_requirement_scope(sess)["scope_id"]
+    pk = _pos_evidence_key(sess, elec_fp, sc)
+    if pk in cmap and isinstance(cmap[pk], list):
+        return list(cmap[pk])
+    b_ep = max(0, _safe_int((sess or {}).get("board_epoch"), 0))
+    multi = (len(_get_session_subtasks(sess)) >= 2) if is_multi is None else bool(is_multi)
+    if b_ep == 0 and not multi and isinstance(cmap.get(elec_fp), list):
+        return list(cmap[elec_fp])
+    return []
+
+
+def _get_scoped_self_start(
+    smap: Any,
+    sess: dict[str, Any] | None,
+    elec_fp: str,
+    scope_id: str = "",
+    *,
+    is_multi: bool | None = None,
+) -> Any:
+    if not isinstance(smap, dict) or not elec_fp:
+        return None
+    sc = scope_id or _resolve_requirement_scope(sess)["scope_id"]
+    pk = _pos_evidence_key(sess, elec_fp, sc)
+    if pk in smap:
+        return smap[pk]
+    b_ep = max(0, _safe_int((sess or {}).get("board_epoch"), 0))
+    multi = (len(_get_session_subtasks(sess)) >= 2) if is_multi is None else bool(is_multi)
+    if b_ep == 0 and not multi and elec_fp in smap:
+        return smap[elec_fp]
+    return None
+
+
 def _record_verified_sequences_from_assertions(
     sess: dict[str, Any],
     elec_fp: str,
     assertions: list[Any] | None,
     spec_check: dict[str, Any] | None,
+    *,
+    scope_id: str = "global",
+    board_epoch: int = 0,
+    sim_res: dict[str, Any] | None = None,
 ) -> set[str]:
     """Record required output sequences independently verified by passing contiguous output_sequence assertions."""
     vmap = sess.get("verified_output_sequences")
@@ -3566,10 +5308,18 @@ def _record_verified_sequences_from_assertions(
     if not isinstance(emap, dict):
         emap = {}
         sess["verified_output_sequence_evidence"] = emap
-    existing = set(vmap.get(elec_fp) or [])
-    ev_list = list(emap.get(elec_fp) or [])
+    pk = _pos_evidence_key(sess, elec_fp, scope_id, board_epoch)
+    existing = set(vmap.get(pk) or [])
+    ev_list = list(emap.get(pk) or [])
     if not (isinstance(assertions, list) and isinstance(spec_check, dict)):
         return existing
+    run_states_rec = (
+        [st for st in (sim_res.get("states") or []) if isinstance(st, dict) and st.get("phase") == "run"]
+        if isinstance(sim_res, dict)
+        else []
+    )
+    if not run_states_rec and isinstance(sim_res, dict):
+        run_states_rec = [st for st in (sim_res.get("states") or []) if isinstance(st, dict)]
     res_list = spec_check.get("results") if isinstance(spec_check.get("results"), list) else []
     for idx_a, raw_a in enumerate(assertions):
         if not isinstance(raw_a, dict):
@@ -3578,28 +5328,47 @@ def _record_verified_sequences_from_assertions(
         if not r_item or r_item.get("status") != "PASS":
             continue
         atype = str(raw_a.get("type") or "").strip().lower()
-        # P0-04 + R24: ONLY contiguous FULL-CYCLE output_sequence assertions satisfy required full-cycle sequences
-        # (half_cycle sequences MUST NOT silently substitute for required cycle-resolution sequence evidence!)
         if atype == "output_sequence":
             res_used = str(raw_a.get("resolution") or "cycle").strip().lower()
             if res_used != "cycle":
                 continue
             exp = str(raw_a.get("expected") or "").strip().upper()
             sampling_used = str(r_item.get("sampling") or raw_a.get("sampling") or "contiguous").strip().lower()
+            m_ticks = list(r_item.get("matched_run_ticks") or [])
+            obs_const_in: dict[str, int] = {}
+            if sampling_used == "contiguous" and run_states_rec:
+                sample_sts = [run_states_rec[t] for t in m_ticks if isinstance(t, int) and 0 <= t < len(run_states_rec)]
+                if not sample_sts:
+                    sample_sts = run_states_rec
+                if sample_sts:
+                    first_in = sample_sts[0].get("inputs") if isinstance(sample_sts[0].get("inputs"), dict) else {}
+                    for k_in in first_in.keys():
+                        vals_in = {
+                            (st.get("inputs") or {}).get(k_in)
+                            for st in sample_sts
+                            if isinstance(st.get("inputs"), dict)
+                        }
+                        if len(vals_in) == 1:
+                            only_v = next(iter(vals_in))
+                            if isinstance(only_v, int) and not isinstance(only_v, bool) and only_v in (0, 1):
+                                obs_const_in[str(k_in).strip().upper()] = int(only_v)
             ev_rec = {
                 "output": str(r_item.get("output") or raw_a.get("output") or "").strip(),
                 "expected": exp,
                 "when_inputs": copy.deepcopy(r_item.get("when_inputs")),
+                "observed_const_inputs": obs_const_in,
                 "sampling": sampling_used,
-                "matched_run_ticks": list(r_item.get("matched_run_ticks") or []),
+                "matched_run_ticks": m_ticks,
+                "scope_id": scope_id,
+                "board_epoch": board_epoch,
             }
             if exp and ev_rec not in ev_list:
                 ev_list.append(ev_rec)
             if exp and sampling_used == "contiguous":
                 existing.add(exp)
-    vmap[elec_fp] = sorted(existing)
+    vmap[pk] = sorted(existing)
     if ev_list:
-        emap[elec_fp] = ev_list[-32:]
+        emap[pk] = ev_list[-32:]
     return existing
 
 
@@ -3609,19 +5378,23 @@ def _record_verified_self_start_from_assertions(
     assertions: list[Any] | None,
     spec_check: dict[str, Any] | None,
     sim_res: dict[str, Any] | None = None,
+    *,
+    scope_id: str = "global",
+    board_epoch: int | None = None,
 ) -> bool:
-    """Record confirmed exhaustive self-start evidence on elec_fp."""
+    """Record confirmed exhaustive self-start evidence scoped by (board_epoch, scope_id, elec_fp)."""
     smap = sess.get("verified_self_start")
     if not isinstance(smap, dict):
         smap = {}
         sess["verified_self_start"] = smap
+    pk = _pos_evidence_key(sess, elec_fp, scope_id, board_epoch)
     ss = sim_res.get("self_start") if isinstance(sim_res, dict) and isinstance(sim_res.get("self_start"), dict) else None
-    prior = smap.get(elec_fp)
+    prior = smap.get(pk)
     if (not ss or not ss.get("checked") or ss.get("reset_active") or sim_res.get("has_unknown_states")
             or (sim_res.get("cycle_info") or {}).get("inconclusive_reason")):
         return prior is True
     if ss.get("is_self_starting") is False:
-        smap.pop(elec_fp, None)
+        smap.pop(pk, None)
         return False
     controls = ss.get("fixed_controls")
     # For large multi-counter state spaces (total_states > 64) where _probe_self_start cannot be exhaustive,
@@ -3647,14 +5420,16 @@ def _record_verified_self_start_from_assertions(
         return True
     cases = set(prior if isinstance(prior, list) else [])
     cases.add(json.dumps(controls, sort_keys=True))
-    smap[elec_fp] = True if len(cases) == 2 ** len(controls) else sorted(cases)
-    return smap[elec_fp] is True
+    smap[pk] = True if len(cases) == 2 ** len(controls) else sorted(cases)
+    return smap[pk] is True
 
 
 def _has_full_output_seq_equiv(
     sess: dict[str, Any],
     elec_fp: str,
     sim_res: dict[str, Any] | None = None,
+    *,
+    scope_id: str = "",
 ) -> bool:
     """Return True for non-SEG7 circuits whose prompt-required output sequences (and self_start if required) are all proven on elec_fp."""
     obs = sim_res.get("observables") if isinstance(sim_res, dict) and isinstance(sim_res.get("observables"), dict) else None
@@ -3666,11 +5441,10 @@ def _has_full_output_seq_equiv(
     req_seqs = [str(x).strip().upper() for x in (reqs.get("required_output_sequences") or []) if str(x).strip()]
     if not req_seqs or any(len(seq) < 2 for seq in req_seqs):
         return False
-    if _missing_required_output_sequences(sess, elec_fp):
+    if _missing_required_output_sequences(sess, elec_fp, scope_id=scope_id):
         return False
     if reqs.get("requires_self_start"):
-        smap = sess.get("verified_self_start") if isinstance(sess.get("verified_self_start"), dict) else {}
-        if smap.get(elec_fp) is not True:
+        if _get_scoped_self_start(sess.get("verified_self_start"), sess, elec_fp, scope_id) is not True:
             return False
     return True
 
@@ -3692,14 +5466,17 @@ def _format_blocking_obligations(obligations: list[dict[str, Any]]) -> list[dict
     return out
 
 
-def _missing_required_output_sequences(sess: dict[str, Any], elec_fp: str) -> list[str]:
-    """Return required binary output sequences from task_requirements not yet independently verified on elec_fp."""
+def _missing_required_output_sequences(sess: dict[str, Any], elec_fp: str, *, scope_id: str = "") -> list[str]:
+    """Return required binary output sequences from task_requirements not yet independently verified on elec_fp in the active scope."""
     reqs = sess.get("task_requirements") if isinstance(sess.get("task_requirements"), dict) else {}
     req_seqs = [str(x).strip().upper() for x in (reqs.get("required_output_sequences") or []) if str(x).strip()]
     if not req_seqs:
         return []
-    vmap = sess.get("verified_output_sequences") if isinstance(sess.get("verified_output_sequences"), dict) else {}
-    verified_cands = [str(x).strip().upper() for x in (vmap.get(elec_fp) or []) if str(x).strip()]
+    verified_cands = [
+        str(x).strip().upper()
+        for x in _get_scoped_pos_list(sess.get("verified_output_sequences"), sess, elec_fp, scope_id)
+        if str(x).strip()
+    ]
     missing: list[str] = []
     for rseq in req_seqs:
         if not any(_seq_matches_required(vc, rseq) for vc in verified_cands):
@@ -4302,45 +6079,71 @@ _COMB_SPEC_REQ_RE = re.compile(
 _RESET_SPEC_REQ_RE = re.compile(r"(?:复位|初态|清零|置数|reset|initial)", re.IGNORECASE)
 
 
-def _classify_assertion_source(a: dict[str, Any], sess: dict[str, Any] | None) -> str:
+def _classify_assertion_source(
+    a: dict[str, Any],
+    sess: dict[str, Any] | None,
+    draft: dict[str, Any] | None = None,
+    *,
+    scope_id: str = "",
+) -> str:
     """Conservatively classify an assertion as 'requirement' (user-specified, immutable) vs 'model' (model-authored).
 
-    Defaults ambiguous assertions to 'requirement' (closes Astra P0-01): checks full accumulated user requirement
-    text (not truncated at 1500 chars), broad Boolean formulas (including short `Q=SW`), combinational functional
-    specs (XOR/full-adder/MUX/decoder), and reset/initial state clauses.
+    R27 hardened:
+      - Uses shared `_resolve_requirement_scope()` so unrelated subtasks NEVER leak into the active subtask!
+      - Respects explicit `scope_id` (frozen subtask provenance recorded at obligation creation).
+      - Protects explicit user vector contracts (`output_vector_sequence`) as immutable 'requirement'.
+      - Defaults ambiguous assertions or missing scope text to 'requirement' (never loosens unknown obligations).
     """
     if not isinstance(a, dict) or not isinstance(sess, dict):
         return "requirement"
     reqs = sess.get("task_requirements") if isinstance(sess.get("task_requirements"), dict) else {}
-    ext_reqs = [r for r in (reqs.get("extracted_requirements") or []) if isinstance(r, dict)]
+    scope = _resolve_requirement_scope(sess, draft, frozen_subtask_id=scope_id)
+    ext_reqs = [r for r in (scope.get("effective_requirements") or []) if isinstance(r, dict)]
     ext_kinds = {str(r.get("kind") or "") for r in ext_reqs}
-    full_txt = str(sess.get("full_requirement_text") or sess.get("initial_user_request") or "").strip()
-    if not full_txt:
+    scope_txt = str(scope.get("scope_text") or "").strip()
+    if not scope_txt:
         return "requirement"
     at = str(a.get("type") or "").strip().lower()
+    has_explicit_vec_contract = (
+        ("output_vector_sequence" in ext_kinds)
+        or bool(_extract_required_vector_sequences(scope_txt))
+    )
 
     if at == "self_start":
-        return "requirement" if (reqs.get("requires_self_start") or "self_start" in ext_kinds) else "model"
+        return "requirement" if ("self_start" in ext_kinds or (not scope["is_multi_subtask"] and reqs.get("requires_self_start"))) else "model"
     if at == "display_sequence":
+        if scope["is_multi_subtask"]:
+            return "requirement" if ("display_seg7" in ext_kinds) else "model"
         return "requirement" if (reqs.get("display_required") or reqs.get("requires_seg7") or "display_seg7" in ext_kinds) else "model"
     if at in ("period", "freq_div"):
         if (
-            reqs.get("required_output_sequences")
-            or (ext_kinds & {"modulus", "freq_div", "counter_dir", "lamp_pattern", "shift_dir", "output_sequence", "display_seg7"})
-            or _PERIOD_MENTION_RE.search(full_txt)
+            (not scope["is_multi_subtask"] and reqs.get("required_output_sequences"))
+            or (ext_kinds & {"modulus", "freq_div", "counter_dir", "lamp_pattern", "shift_dir", "output_sequence", "output_vector_sequence", "display_seg7"})
+            or _PERIOD_MENTION_RE.search(scope_txt)
         ):
             return "requirement"
         return "model"
     if at == "output_sequence":
-        if reqs.get("required_output_sequences") or (ext_kinds & {"output_sequence", "freq_div", "counter_dir", "lamp_count", "lamp_pattern", "shift_dir"}):
+        if (
+            (not scope["is_multi_subtask"] and reqs.get("required_output_sequences"))
+            or (ext_kinds & {"output_sequence", "output_vector_sequence", "freq_div", "counter_dir", "lamp_count", "lamp_pattern", "shift_dir"})
+        ):
             return "requirement"
         return "model"
     if at == "output_vector_sequence":
-        if reqs.get("required_output_sequences") or (ext_kinds & {"output_sequence", "lamp_count", "lamp_pattern", "shift_dir"}):
+        if (
+            has_explicit_vec_contract
+            or (not scope["is_multi_subtask"] and reqs.get("required_output_sequences"))
+            or (ext_kinds & {"output_sequence", "lamp_count", "lamp_pattern", "shift_dir"})
+        ):
             return "requirement"
         return "model"
     if at == "state_sequence":
-        if reqs.get("required_output_sequences") or (ext_kinds & {"output_sequence", "lamp_count", "lamp_pattern", "shift_dir"}):
+        if (
+            has_explicit_vec_contract
+            or (not scope["is_multi_subtask"] and reqs.get("required_output_sequences"))
+            or (ext_kinds & {"output_sequence", "lamp_count", "lamp_pattern", "shift_dir"})
+        ):
             return "requirement"
         return "model"
     if at in ("reg_range", "reg_bounds", "reg_coverage", "cross_transition"):
@@ -4348,11 +6151,15 @@ def _classify_assertion_source(a: dict[str, Any], sess: dict[str, Any] | None) -
             return "requirement"
         return "model"
     if at in ("truth_table_expr", "truth_table_rows"):
-        if reqs.get("required_output_sequences") or _BOOL_FORMULA_REQ_RE.search(full_txt) or _COMB_SPEC_REQ_RE.search(full_txt):
+        if (
+            (not scope["is_multi_subtask"] and reqs.get("required_output_sequences"))
+            or _BOOL_FORMULA_REQ_RE.search(scope_txt)
+            or _COMB_SPEC_REQ_RE.search(scope_txt)
+        ):
             return "requirement"
         return "model"
     if at in ("reset_state", "initial_state"):
-        return "requirement" if _RESET_SPEC_REQ_RE.search(full_txt) else "model"
+        return "requirement" if _RESET_SPEC_REQ_RE.search(scope_txt) else "model"
     return "requirement"
 
 
@@ -4378,6 +6185,65 @@ def _bool_semantic_support(lv_mod: Any, ast: Any, all_vars: list[str]) -> tuple[
     return support, outputs
 
 
+def _correction_budget_key(
+    sess: dict[str, Any] | None,
+    elec_fp: str,
+    target_key: str,
+    *,
+    scope_id: str = "",
+) -> str:
+    """Scoped one-shot correction budget key (P1-01): isolates task_epoch, board_epoch, and scope_id."""
+    t_ep = max(1, _safe_int((sess or {}).get("task_epoch"), 1))
+    b_ep = max(0, _safe_int((sess or {}).get("board_epoch"), 0))
+    sc = str(scope_id or "global").strip() or "global"
+    return f"ep{t_ep}|b{b_ep}|{sc}|{elec_fp}|{target_key}"
+
+
+def _is_valid_bit_order_permutation(
+    o_list: list[str],
+    c_list: list[str],
+    *,
+    orig_cyclic: bool = True,
+    cand_cyclic: bool = True,
+    o_outs: list[str] | None = None,
+    c_outs: list[str] | None = None,
+) -> bool:
+    """O(N²·w) cyclic / O(N·w) non-cyclic strict equal-length bit-column permutation check (closes P0-07 & P2).
+
+    - Rejects length changes (e.g. 3-state -> 4-state).
+    - Rejects state collapse (distinct counts must match exactly).
+    - Forbids `cycle=False -> True` rotation upgrade (anchored non-cyclic prefix stays unrotated).
+    - Compares column multisets instead of factorial O(w!) permutations.
+    """
+    from collections import Counter as _Counter
+    if not o_list or not c_list or len(c_list) != len(o_list):
+        return False
+    if len(set(c_list)) != len(set(o_list)):
+        return False
+    if (not orig_cyclic) and cand_cyclic:
+        return False
+    w = len(o_list[0])
+    if w < 2 or w > 32 or any(len(x) != w for x in o_list) or any(len(x) != w for x in c_list):
+        return False
+    if any(any(ch not in "01" for ch in x) for x in o_list) or any(any(ch not in "01" for ch in x) for x in c_list):
+        return False
+    aligned_c = list(c_list)
+    if o_outs and c_outs and o_outs != c_outs:
+        if sorted(o_outs) != sorted(c_outs):
+            return False
+        pos_map = {nm: idx for idx, nm in enumerate(c_outs)}
+        aligned_c = ["".join(v[pos_map[nm]] for nm in o_outs) for v in c_list]
+
+    o_cols = _Counter(tuple(o_list[r][c] for r in range(len(o_list))) for c in range(w))
+    rotations = range(len(aligned_c)) if orig_cyclic else (0,)
+    for k in rotations:
+        rot_c = aligned_c[k:] + aligned_c[:k] if k else aligned_c
+        c_cols = _Counter(tuple(rot_c[r][c] for r in range(len(rot_c))) for c in range(w))
+        if o_cols == c_cols:
+            return True
+    return False
+
+
 def _find_valid_model_correction(
     ob: dict[str, Any],
     passed_dicts: list[dict[str, Any]],
@@ -4386,16 +6252,20 @@ def _find_valid_model_correction(
     elec_fp: str,
     spec_check: dict[str, Any] | None,
     passed_results_by_id: dict[int, dict[str, Any]] | None = None,
+    draft: dict[str, Any] | None = None,
+    sim_res: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     """Return a passing candidate assertion that validly corrects a 'model'-sourced obligation, or None.
 
-    Enforces all 5 strict guards (closed Astra P0-01/02, P1-01/02/03, P2-01):
+    Enforces all 5 strict guards (closed Astra P0-01/02, P1-01/02/03, P2-01 + R27 bit-order & scope guards):
       1) ob['source'] == 'model' (missing defaults to 'requirement' -> forbidden)
       2) exact same type and check target (_assertion_target_key, ignoring unsupported fields)
       3) candidate actually passed in this run (with exact index-bound result verification)
-      4) semantic verification strength strictly non-decreasing (no tautologies, constant collapse,
-         dropped rows/outputs, cycle=True->False downgrade, reg_range collapse, or new X/Z expectations)
-      5) no requirement conflict AND persistent non-truncated one-shot budget per (elec_fp, target_key)
+      4) semantic verification strength strictly non-decreasing (bit-order permutation only for vector/state
+         sequences; no tautologies, constant collapse, dropped rows/outputs, cycle=True->False downgrade,
+         reg_range collapse, or new X/Z expectations)
+      5) no requirement conflict AND persistent non-truncated one-shot budget per (elec_fp, target_key),
+         evaluated strictly under the obligation's frozen `subtask_id`.
     """
     if not isinstance(ob, dict) or ob.get("source", "requirement") != "model":
         return None
@@ -4406,16 +6276,32 @@ def _find_valid_model_correction(
     orig_tk = _assertion_target_key(orig)
     if not otype or not orig_tk:
         return None
-    # P1-02: Separate persistent consumed-key ledger (never truncated across task epoch!)
-    consumed_key = f"{elec_fp}|{orig_tk}"
+    frozen_sid = str(ob.get("subtask_id") or "").strip()
+    eff_draft = draft if isinstance(draft, dict) else (sess.get("draft_netlist") if isinstance(sess.get("draft_netlist"), dict) else None)
+    eff_sim = sim_res if isinstance(sim_res, dict) else (sess.get("last_sim") if isinstance(sess.get("last_sim"), dict) else None)
+    # P1-01: Scoped persistent consumed-key ledger (task_epoch + board_epoch + scope_id + elec_fp + target_key)
+    eff_scope_key = frozen_sid or _resolve_requirement_scope(sess, eff_draft)["scope_id"]
+    consumed_key = _correction_budget_key(sess, elec_fp, orig_tk, scope_id=eff_scope_key)
     consumed_keys = set(str(x) for x in (sess.get("consumed_correction_keys") or []))
     if consumed_key in consumed_keys:
         return None
-    # Backward-compatible check against model_assertion_corrections too
+    # Backward-compatible check against model_assertion_corrections within the SAME scope
     existing_corrs = [c for c in (sess.get("model_assertion_corrections") or []) if isinstance(c, dict)]
-    if any(c.get("elec_fp") == elec_fp and c.get("target_key") == orig_tk for c in existing_corrs):
+    if any(
+        c.get("elec_fp") == elec_fp
+        and c.get("target_key") == orig_tk
+        and (
+            c.get("budget_key") == consumed_key
+            or (
+                c.get("budget_key") is None
+                and str(c.get("scope_id") or eff_scope_key) == eff_scope_key
+                and int(c.get("board_epoch") or 0) == max(0, _safe_int(sess.get("board_epoch"), 0))
+            )
+        )
+        for c in existing_corrs
+    ):
         return None
-    if _classify_assertion_source(orig, sess) != "model":
+    if _classify_assertion_source(orig, sess, eff_draft, scope_id=frozen_sid) != "model":
         return None
 
     lv_mod = _import_logic_verifier()
@@ -4427,7 +6313,7 @@ def _find_valid_model_correction(
             continue
         if _assertion_target_key(cand) != orig_tk:
             continue
-        if _classify_assertion_source(cand, sess) != "model":
+        if _classify_assertion_source(cand, sess, eff_draft, scope_id=frozen_sid) != "model":
             continue
         if _canonical_assertion_sig(cand) == _canonical_assertion_sig(orig):
             continue
@@ -4540,6 +6426,23 @@ def _find_valid_model_correction(
             c_res = str(cand.get("resolution") or "cycle").strip().lower()
             if o_res == "half_cycle" and c_res != "half_cycle":
                 continue
+            # R27: Require strict equal-length bit-column permutation / port-realignment equivalence (no state addition/collapse, no cycle=False->True!)
+            if not _is_valid_bit_order_permutation(
+                o_list,
+                c_list,
+                orig_cyclic=bool(orig.get("cycle", True)),
+                cand_cyclic=bool(cand.get("cycle", True)),
+                o_outs=o_outs,
+                c_outs=c_outs,
+            ):
+                continue
+            # If the physical circuit forms a counter chain, confirm the candidate is explained by real bit weights
+            if eff_draft is not None and eff_sim is not None and c_res == "cycle":
+                wi_chk = _resolve_physical_counter_weights(eff_draft, eff_sim)
+                if wi_chk.get("has_counter_topology"):
+                    norm_c = _normalize_counter_vector_to_msb_first(eff_draft, eff_sim, c_outs, c_list, weights_info=wi_chk)
+                    if norm_c is None:
+                        continue
             return cand
 
         if otype == "freq_div":
@@ -4590,6 +6493,19 @@ def _find_valid_model_correction(
             c_has_xz = any(("X" in s or "Z" in s) for s in c_list)
             if (not o_has_xz) and c_has_xz:
                 continue
+            # R27: Require strict equal-length bit-column permutation without state addition/collapse or cycle=False->True!
+            if not _is_valid_bit_order_permutation(
+                o_list,
+                c_list,
+                orig_cyclic=bool(orig.get("cycle", True)),
+                cand_cyclic=bool(cand.get("cycle", True)),
+            ):
+                continue
+            if eff_draft is not None and eff_sim is not None:
+                wi_chk_s = _resolve_physical_counter_weights(eff_draft, eff_sim)
+                if wi_chk_s.get("has_counter_topology"):
+                    if _normalize_state_seq_to_msb_first(eff_draft, eff_sim, c_list, weights_info=wi_chk_s) is None:
+                        continue
             return cand
 
         if otype == "reg_range":
@@ -4669,7 +6585,9 @@ def _record_model_assertion_correction(
 ) -> None:
     orig = ob.get("assertion") if isinstance(ob.get("assertion"), dict) else {}
     tk = _assertion_target_key(orig)
-    consumed_key = f"{elec_fp}|{tk}"
+    sc_id = str(ob.get("subtask_id") or "").strip() or _resolve_requirement_scope(sess)["scope_id"]
+    b_ep = max(0, _safe_int(sess.get("board_epoch"), 0))
+    consumed_key = _correction_budget_key(sess, elec_fp, tk, scope_id=sc_id)
     consumed = list(sess.get("consumed_correction_keys") or [])
     if consumed_key in consumed:
         return
@@ -4677,6 +6595,9 @@ def _record_model_assertion_correction(
     sess["consumed_correction_keys"] = consumed
     corrs = [c for c in (sess.get("model_assertion_corrections") or []) if isinstance(c, dict)]
     corrs.append({
+        "budget_key": consumed_key,
+        "scope_id": sc_id,
+        "board_epoch": b_ep,
         "elec_fp": elec_fp,
         "target_key": tk,
         "type": str(orig.get("type") or ob.get("type") or "").lower(),
@@ -4728,6 +6649,38 @@ def _record_period_rewrite_if_any(
         sess["period_rewrites"] = rws[-16:]
 
 
+def _extract_effective_run_signal_inputs(
+    norm_netlist: dict[str, Any] | None,
+    sim_res: dict[str, Any] | None,
+) -> dict[str, int]:
+    """Extract constant non-clock, non-reset signal inputs observed across executed run ticks."""
+    if not isinstance(norm_netlist, dict) or not isinstance(sim_res, dict):
+        return {}
+    if str(sim_res.get("mode") or "").lower() == "combinational":
+        return {}
+    sig_names = [
+        str(i["name"])
+        for i in (norm_netlist.get("inputs") or [])
+        if isinstance(i, dict) and i.get("name") and str(i.get("kind") or "signal") == "signal"
+    ]
+    if not sig_names:
+        return {}
+    run_states = [
+        st for st in (sim_res.get("states") or [])
+        if isinstance(st, dict) and st.get("phase") == "run" and isinstance(st.get("inputs"), dict)
+    ]
+    if not run_states:
+        return {}
+    const_map: dict[str, int] = {}
+    for nm in sig_names:
+        vals = {st["inputs"].get(nm) for st in run_states}
+        if len(vals) == 1:
+            only_v = next(iter(vals))
+            if only_v in (0, 1):
+                const_map[nm] = int(only_v)
+    return const_map
+
+
 def _assertion_covers_obligation(
     ob: dict[str, Any],
     submitted_dicts: list[dict[str, Any]],
@@ -4737,6 +6690,7 @@ def _assertion_covers_obligation(
     full_output_seq_equiv: bool = False,
     spec_check: dict[str, Any] | None = None,
     sim_res: dict[str, Any] | None = None,
+    cur_elec_fp: str = "",
 ) -> tuple[bool, str | None, dict[str, Any] | None]:
     """Check whether submitted passing assertions satisfy or strengthen a previously failed obligation."""
     sig = str(ob.get("sig") or "")
@@ -4803,10 +6757,97 @@ def _assertion_covers_obligation(
             None,
         )
 
+    def _blocked_by_failed_run_inputs() -> tuple[bool, str | None]:
+        if (
+            otype not in ("output_sequence", "output_vector_sequence")
+            or not cur_elec_fp
+            or str(ob.get("elec_fp") or "") != cur_elec_fp
+            or not isinstance(sim_res, dict)
+            or str(sim_res.get("mode") or "").lower() == "combinational"
+        ):
+            return False, None
+        fri_list: list[dict[str, int]] = []
+        if isinstance(ob.get("failed_run_inputs_list"), list):
+            fri_list.extend(d for d in ob["failed_run_inputs_list"] if isinstance(d, dict) and d)
+        if isinstance(ob.get("failed_run_inputs"), dict) and ob["failed_run_inputs"]:
+            if ob["failed_run_inputs"] not in fri_list:
+                fri_list.append(ob["failed_run_inputs"])
+        if not fri_list:
+            return False, None
+        run_states_c = [
+            st for st in (sim_res.get("states") or [])
+            if isinstance(st, dict) and st.get("phase") == "run" and isinstance(st.get("inputs"), dict)
+        ]
+        if not run_states_c:
+            return False, None
+        lv_chk = _import_logic_verifier()
+        for fri in fri_list:
+            if otype == "output_sequence" and isinstance(orig, dict) and orig.get("output") and orig.get("expected"):
+                # Strictly verify the original obligation passes INSIDE the exact failed stimulus condition window!
+                cond_probe = dict(orig)
+                cond_probe["when_inputs"] = dict(fri)
+                cond_eval = lv_chk.evaluate_spec_assertions(sim_res, [cond_probe])
+                cond_res = (cond_eval or {}).get("results", [{}])[0]
+                if not (isinstance(cond_res, dict) and cond_res.get("status") == "PASS"):
+                    return (
+                        True,
+                        f"同一未修改电路此前在输入条件 {fri} 下断言失败，必须在完整满足 {fri} 的验收窗口内重新 PASS 才能清偿该历史失败义务",
+                    )
+            else:
+                # For output_vector_sequence: bind to the EXACT same canonical assertion & require non-empty integer ticks
+                orig_vs_canon = _canonical_assertion_sig(orig) if isinstance(orig, dict) else ""
+                win_ok = False
+                sc_res_list = (spec_check or {}).get("results") or []
+                for idx_r, r_it in enumerate(sc_res_list):
+                    if not (isinstance(r_it, dict) and r_it.get("status") == "PASS" and str(r_it.get("type") or "").lower() == otype):
+                        continue
+                    if orig_vs_canon:
+                        cand_a = submitted_dicts[idx_r] if (idx_r < len(submitted_dicts) and isinstance(submitted_dicts[idx_r], dict)) else None
+                        if cand_a is None or _canonical_assertion_sig(cand_a) != orig_vs_canon:
+                            continue
+                    m_ticks = r_it.get("matched_run_ticks")
+                    if isinstance(m_ticks, list):
+                        int_ticks = [ti for ti in m_ticks if type(ti) is int]
+                        if (
+                            int_ticks
+                            and len(int_ticks) == len(m_ticks)
+                            and all(
+                                0 <= ti < len(run_states_c) and all(run_states_c[ti]["inputs"].get(k) == v for k, v in fri.items())
+                                for ti in int_ticks
+                            )
+                        ):
+                            win_ok = True
+                            break
+                    elif all(all(st["inputs"].get(k) == v for k, v in fri.items()) for st in run_states_c):
+                        win_ok = True
+                        break
+                if not win_ok:
+                    return (
+                        True,
+                        f"同一未修改电路此前在输入条件 {fri} 下断言失败，必须在完整满足 {fri} 的验收窗口内重新 PASS 才能清偿该历史失败义务",
+                    )
+        return False, None
+
     if sig and sig in submitted_sigs:
+        # P0-3 / P0-C: On the EXACT SAME unmodified circuit, switching external signal stimulus (e.g. X=0 -> X=1)
+        # MUST NOT clear a previous unconditional output_sequence / output_vector_sequence failure!
+        blk_fri, blk_msg = _blocked_by_failed_run_inputs()
+        if blk_fri:
+            return False, blk_msg, None
         return True, None, None
 
+    if otype in ("output_vector_sequence", "state_sequence"):
+        orig_canon_vs = _canonical_assertion_sig(orig)
+        if orig_canon_vs and any(_canonical_assertion_sig(a) == orig_canon_vs for a in submitted_dicts):
+            blk_fri, blk_msg = _blocked_by_failed_run_inputs()
+            if blk_fri:
+                return False, blk_msg, None
+            return True, None, None
+
     if otype == "output_sequence":
+        blk_fri, blk_msg = _blocked_by_failed_run_inputs()
+        if blk_fri:
+            return False, blk_msg, None
         orig_canon = _canonical_assertion_sig(orig)
         if orig_canon and any(_canonical_assertion_sig(a) == orig_canon for a in submitted_dicts):
             return True, None, None
@@ -4929,6 +6970,316 @@ def _obligation_required_cycles(ob_item: dict[str, Any]) -> int:
     if isinstance(ob_t, int) and ob_t >= 0:
         ob_c = max(ob_c, ob_t + 1)
     return ob_c
+
+
+def _min_combined_seq_len(seqs: list[str]) -> int:
+    """Lower bound on length of a single string containing every sequence in seqs (contiguous)."""
+    uniq = sorted({s.upper() for s in seqs if s}, key=len, reverse=True)
+    kept: list[str] = []
+    for s in uniq:
+        if not any(s in k for k in kept):
+            kept.append(s)
+    if len(kept) <= 1:
+        return len(kept[0]) if kept else 0
+    # Pairwise max overlap lower bound (for 2 strings exact; for >=3 conservative pairwise bound)
+    if len(kept) == 2:
+        a, b = kept
+        best_ov = 0
+        for x, y in ((a, b), (b, a)):
+            lim = min(len(x), len(y))
+            for k in range(lim, 0, -1):
+                if x.endswith(y[:k]):
+                    best_ov = max(best_ov, k)
+                    break
+        return len(a) + len(b) - best_ov
+    return max(len(x) + len(y) - max(
+        (k for k in range(min(len(x), len(y)), 0, -1) if x.endswith(y[:k]) or y.endswith(x[:k])),
+        default=0,
+    ) for i, x in enumerate(kept) for y in kept[i + 1:])
+
+
+def _annotate_acceptance_config_issues(
+    sess: dict[str, Any],
+    norm_netlist: dict[str, Any],
+    assertions: list[Any] | None,
+    spec_check: dict[str, Any] | None,
+    sim_res: dict[str, Any] | None,
+    sim_vectors: list[Any] | None,
+    cycles: int,
+    reset_cycles: int,
+    sim_vector_layout: str,
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    """P0-1/P0-2/P0-3/P1-1..P1-4: Classify misconfigured multi-branch assertions using ACTUAL sim_res samples.
+
+    Gate safety invariants:
+    - ONLY a trusted, uniquely-bound conditional requirement clause from task_requirements whose condition had
+      ZERO executed ticks in sim_res['states'] may downgrade its FAIL to INCONCLUSIVE + param_error=True.
+    - Executed branches and assertions without trusted condition mapping NEVER have FAIL erased (at most an
+      advisory warning is attached without altering FAIL or skipping failed_keys / session_failed_obligations).
+    - suggested_retry['combined_run'] emits directly executable 'vectors' (not unconsumed pseudo-fields) and
+      preserves the caller's reset_cycles.
+    """
+    if not isinstance(assertions, list) or not assertions or not isinstance(spec_check, dict) or not isinstance(sim_res, dict):
+        return spec_check, None
+    if str(sim_res.get("mode") or "").lower() == "combinational":
+        return spec_check, None
+    results = spec_check.get("results")
+    if not isinstance(results, list) or not results:
+        return spec_check, None
+
+    inputs_list = [i for i in (norm_netlist.get("inputs") or []) if isinstance(i, dict) and i.get("name")]
+    outputs_list = [o for o in (norm_netlist.get("outputs") or []) if isinstance(o, dict) and o.get("name")]
+    in_ci: dict[str, str] = {str(i["name"]).upper(): str(i["name"]) for i in inputs_list}
+    out_ci: dict[str, str] = {str(o["name"]).upper(): str(o["name"]) for o in outputs_list}
+    single_out_name = str(outputs_list[0]["name"]) if len(outputs_list) == 1 else ""
+
+    # Use ACTUAL executed run-tick input samples directly from sim_res['states'] (P1-2: zero divergence!)
+    run_tick_inputs: list[dict[str, int]] = [
+        dict(st.get("inputs") or {})
+        for st in (sim_res.get("states") or [])
+        if isinstance(st, dict) and st.get("phase") == "run" and isinstance(st.get("inputs"), dict)
+    ]
+    if not run_tick_inputs:
+        return spec_check, None
+
+    reqs = sess.get("task_requirements") if isinstance(sess.get("task_requirements"), dict) else {}
+    cond_clauses: list[dict[str, Any]] = []
+    for rq in (reqs.get("extracted_requirements") or []):
+        if not isinstance(rq, dict) or str(rq.get("kind") or "") != "output_sequence":
+            continue
+        p = rq.get("params") if isinstance(rq.get("params"), dict) else {}
+        exp_s = str(p.get("expected") or "").strip().upper()
+        wi_raw = p.get("when_inputs") if isinstance(p.get("when_inputs"), dict) and p.get("when_inputs") else None
+        if not exp_s or not wi_raw:
+            continue
+        mapped_wi: dict[str, int] = {}
+        ok_map = True
+        for k, v in wi_raw.items():
+            act_k = in_ci.get(str(k).upper())
+            if not act_k:
+                ok_map = False
+                break
+            try:
+                mapped_wi[act_k] = 1 if int(v) else 0
+            except Exception:
+                ok_map = False
+                break
+        if ok_map and mapped_wi:
+            req_out_raw = str(p.get("output") or "").strip()
+            req_out_bound = out_ci.get(req_out_raw.upper(), "") if req_out_raw else single_out_name
+            cond_clauses.append({
+                "expected": exp_s,
+                "when_inputs": mapped_wi,
+                "output": req_out_bound,
+            })
+
+    rc = max(0, int(reset_cycles))
+    cyc = max(1, int(cycles))
+    vl_used = str(sim_res.get("vector_layout_used") or sim_vector_layout or "auto").strip().lower()
+    unused_cnt = int(sim_res.get("unused_vector_count") or 0)
+    vecs = [v for v in sim_vectors if isinstance(v, dict)] if isinstance(sim_vectors, list) else []
+    unused_tail = vecs[-unused_cnt:] if (unused_cnt > 0 and len(vecs) >= unused_cnt) else []
+
+    def _ticks_matching(cond_map: dict[str, int]) -> int:
+        return sum(1 for st in run_tick_inputs if all(st.get(k) == v for k, v in cond_map.items()))
+
+    def _tail_has_cond(cond_map: dict[str, int]) -> bool:
+        for tv in unused_tail:
+            if all((k in tv and (1 if int(tv[k]) else 0) == v) for k, v in cond_map.items() if isinstance(tv.get(k), (int, bool))):
+                if all(k in tv for k in cond_map):
+                    return True
+        return False
+
+    def _build_retry_payload(target_out: str) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+        missing_conds: list[dict[str, Any]] = []
+        # P1-A: Strictly exclude clauses not uniquely bound to target_out (prevents cross-output pollution)
+        scoped_clauses = [
+            cl for cl in cond_clauses
+            if cl["output"] and target_out and cl["output"].upper() == target_out.upper()
+        ]
+        if not scoped_clauses:
+            return missing_conds, {}
+        combined_assertions: list[dict[str, Any]] = []
+        combined_vectors: list[dict[str, int]] = []
+        separate_runs: list[dict[str, Any]] = []
+        total_len = 0
+        for cl in scoped_clauses:
+            wi_m = cl["when_inputs"]
+            exp_m = cl["expected"]
+            out_m = cl["output"] or target_out or "Y"
+            req_len = len(exp_m)
+            obs_n = _ticks_matching(wi_m)
+            if obs_n < req_len:
+                missing_conds.append({
+                    "output": out_m,
+                    "when_inputs": dict(wi_m),
+                    "expected": exp_m,
+                    "observed_ticks": obs_n,
+                    "required_ticks": req_len,
+                })
+            total_len += req_len
+            combined_assertions.append({
+                "type": "output_sequence",
+                "output": out_m,
+                "expected": exp_m,
+                "when_inputs": dict(wi_m),
+            })
+            if len(combined_vectors) + req_len <= 64:
+                combined_vectors.extend([dict(wi_m)] * req_len)
+            separate_runs.append({
+                "mode": "seq",
+                "cycles": req_len,
+                "reset_cycles": rc,
+                "vector_layout": "run_only",
+                "vectors": [dict(wi_m)] * req_len,
+                "assertions": [{
+                    "type": "output_sequence",
+                    "output": out_m,
+                    "expected": exp_m,
+                    "when_inputs": dict(wi_m),
+                }],
+            })
+        retry_obj: dict[str, Any] = {
+            "separate_runs": separate_runs,
+        }
+        if len(combined_vectors) == total_len:
+            retry_obj["combined_run"] = {
+                "mode": "seq",
+                "cycles": total_len,
+                "reset_cycles": rc,
+                "vector_layout": "run_only",
+                "vectors": combined_vectors,
+                "assertions": combined_assertions,
+            }
+        return missing_conds, retry_obj
+
+    # Collect unconditional output_sequence assertions grouped by (output, resolution)
+    uncond_by_out_res: dict[tuple[str, str], list[tuple[int, str, str]]] = {}
+    for idx_a, a in enumerate(assertions):
+        if idx_a >= len(results) or not isinstance(a, dict):
+            continue
+        if str(a.get("type") or "").strip().lower() != "output_sequence":
+            continue
+        if a.get("when_inputs"):
+            continue
+        out_u = str(a.get("output") or "").strip().upper()
+        exp_u = str(a.get("expected") or "").strip().upper()
+        res_u = str(a.get("resolution") or "cycle").strip().lower()
+        if out_u and exp_u:
+            uncond_by_out_res.setdefault((out_u, res_u), []).append((idx_a, str(a.get("output")), exp_u))
+
+    downgraded_indices: dict[int, tuple[str, str]] = {}
+    target_out_cfg = single_out_name
+
+    # Rule 1 (ONLY rule allowed to downgrade FAIL -> INCONCLUSIVE + param_error):
+    # Trusted, uniquely-bound conditional requirement clause (matching output + sequence) whose when_inputs had
+    # ZERO executed ticks in sim_res['states']! Executed branches ALWAYS keep genuine FAIL!
+    if cond_clauses:
+        for (out_u, _res_u), items in uncond_by_out_res.items():
+            for idx_a, out_orig, exp_u in items:
+                r_it = results[idx_a] if isinstance(results[idx_a], dict) else {}
+                if r_it.get("status") != "FAIL":
+                    continue
+                # P0-A: Strictly require exact sequence equality (NEVER substring/rotation) for downgrading!
+                matching_cls = [
+                    cl for cl in cond_clauses
+                    if (cl["output"] and cl["output"].upper() == out_u)
+                    and (cl["expected"] == exp_u)
+                ]
+                if len(matching_cls) == 1:
+                    req_wi = matching_cls[0]["when_inputs"]
+                    if _ticks_matching(req_wi) == 0:
+                        target_out_cfg = out_orig
+                        if _tail_has_cond(req_wi):
+                            kind_r = "truncated_branch_vectors"
+                            msg_r = (
+                                f"验收刺激配置错误（非电路故障）：传入 {len(vecs)} 条 vectors 但 cycles={cyc}（layout={vl_used}），"
+                                f"导致序列 '{exp_u}' 对应的工况 {req_wi} 被截断未执行（0 拍）！"
+                                f"请将 cycles 设为至少 {cyc + unused_cnt} 并为各分支断言补上 when_inputs。"
+                            )
+                        else:
+                            kind_r = "stimulus_condition_mismatch"
+                            msg_r = (
+                                f"验收激励与断言工况不匹配（非电路故障）：序列 '{exp_u}' 对应题目条件 {req_wi}，"
+                                f"但当前 {cyc} 拍仿真激励中该条件出现 0 拍！请切换控制输入 vectors（或拼接多段激励并加 when_inputs）后复验。"
+                            )
+                        downgraded_indices[idx_a] = (kind_r, msg_r)
+
+    # Rule 2 (ADVISORY ONLY — NEVER downgrades FAIL or clears obligations! Closes P0-1, P0-2, P1-4):
+    advisory_conflict: tuple[str, str] | None = None
+    if not downgraded_indices:
+        for (out_u, res_u), items in uncond_by_out_res.items():
+            distinct_exps = list(dict.fromkeys(exp_u for _, _, exp_u in items))
+            if len(distinct_exps) < 2:
+                continue
+            sample_budget = (2 * cyc) if res_u == "half_cycle" else cyc
+            min_comb = _min_combined_seq_len(distinct_exps)
+            if min_comb > sample_budget and any(
+                isinstance(results[idx_a], dict) and results[idx_a].get("status") == "FAIL"
+                for idx_a, _, _ in items
+            ):
+                target_out_cfg = items[0][1]
+                advisory_conflict = (
+                    "mutually_exclusive_unconditional_assertions",
+                    (
+                        f"注意：输出 {target_out_cfg} 在单次 {sample_budget} 采样点（resolution={res_u}）内同时提交了多条未带 when_inputs 的序列"
+                        f" {distinct_exps}（最短共存长度 {min_comb} > {sample_budget}），请核查是否分属不同控制输入工况并补齐 when_inputs 或拆分为两次仿真。"
+                    ),
+                )
+                break
+
+    if not downgraded_indices and advisory_conflict is None:
+        return spec_check, None
+
+    if not downgraded_indices and advisory_conflict is not None:
+        missing_conds, suggested_retry = _build_retry_payload(target_out_cfg)
+        return spec_check, {
+            "kind": advisory_conflict[0],
+            "reason": advisory_conflict[1],
+            "advisory_only": True,
+            "downgraded_assertion_indices": [],
+            "has_genuine_circuit_failure": True,
+            "missing_conditions": missing_conds,
+            "suggested_retry": suggested_retry,
+        }
+
+    sc_new = copy.deepcopy(spec_check)
+    new_results = sc_new.get("results") or []
+    first_kind = ""
+    first_reason = ""
+    for idx_a, (kind_r, msg_r) in downgraded_indices.items():
+        if not first_kind:
+            first_kind, first_reason = kind_r, msg_r
+        if 0 <= idx_a < len(new_results) and isinstance(new_results[idx_a], dict):
+            new_results[idx_a]["status"] = "INCONCLUSIVE"
+            new_results[idx_a]["param_error"] = True
+            new_results[idx_a]["config_error"] = True
+            new_results[idx_a]["config_error_kind"] = kind_r
+            new_results[idx_a]["reason"] = msg_r
+
+    passed_n = sum(1 for r in new_results if isinstance(r, dict) and r.get("status") == "PASS")
+    failed_n = sum(1 for r in new_results if isinstance(r, dict) and r.get("status") == "FAIL")
+    inc_n = sum(1 for r in new_results if isinstance(r, dict) and r.get("status") == "INCONCLUSIVE")
+    sc_new["passed"] = passed_n
+    sc_new["failed"] = failed_n
+    sc_new["inconclusive"] = inc_n
+    sc_new["status"] = "SPEC_FAIL"
+    first_fail = next((r for r in new_results if isinstance(r, dict) and r.get("status") == "FAIL"), None)
+    if first_fail is None:
+        first_fail = next((r for r in new_results if isinstance(r, dict) and r.get("status") != "PASS"), None)
+    sc_new["first_failure"] = first_fail
+
+    missing_conds, suggested_retry = _build_retry_payload(target_out_cfg)
+    cfg_err_info: dict[str, Any] = {
+        "kind": first_kind,
+        "reason": first_reason,
+        "advisory_only": False,
+        "downgraded_assertion_indices": sorted(downgraded_indices.keys()),
+        "has_genuine_circuit_failure": failed_n > 0,
+        "missing_conditions": missing_conds,
+        "suggested_retry": suggested_retry,
+    }
+    return sc_new, cfg_err_info
 
 
 def _build_stimulus_coverage_warning(
@@ -5131,6 +7482,8 @@ def _check_contract_drift(
                     elec_fp=cur_elec_fp,
                     spec_check=spec_check,
                     passed_results_by_id=passed_results_by_id,
+                    draft=cur_draft,
+                    sim_res=sim_res,
                 )
                 is not None
             ):
@@ -5238,6 +7591,332 @@ def _evaluate_display_gate(
     }
 
 
+def _evaluate_delivery_gate(
+    sess: dict[str, Any],
+    draft: dict[str, Any] | None = None,
+    sim: dict[str, Any] | None = None,
+    *,
+    mode: str = "archive",
+    explicit_subtask_id: str = "",
+    frozen_subtask_id: str = "",
+    title_hint: str = "",
+) -> dict[str, Any]:
+    """Unified three-tier delivery evaluator: SPEC_PASS vs REQUIREMENTS_VERIFIED vs DELIVERY_COMPLETE.
+
+    - `mode="archive"`: checks active/matched subtask before archiving & clearing board.
+      Hard-blocks on SPEC_FAIL, CONTRADICTED, and any mandatory verifiable requirement still UNVERIFIED.
+    - `mode="final"`: checks ALL required subtasks (including legacy completed subtasks lacking
+      `verified_requirement_ids`) AND the active working board if any required subtask remains pending
+      or for single-task sessions.
+    """
+    eff_draft = draft if isinstance(draft, dict) else (sess.get("draft_netlist") if isinstance(sess.get("draft_netlist"), dict) else None)
+    eff_sim = sim if isinstance(sim, dict) else (
+        sess.get("validated_sim") if isinstance(sess.get("validated_sim"), dict) else (
+            sess.get("last_sim") if isinstance(sess.get("last_sim"), dict) else None
+        )
+    )
+    has_draft = isinstance(eff_draft, dict) and bool(eff_draft.get("components") or [])
+    tier = _get_validation_tier(sess, eff_draft) if has_draft else "UNVALIDATED"
+    unres_obs = [o for o in (sess.get("session_failed_obligations") or []) if isinstance(o, dict)]
+    cv_mm = sess.get("cross_verify_mismatches") if isinstance(sess.get("cross_verify_mismatches"), dict) else {}
+    elec_fp = _canonical_netlist_fp(eff_draft) if has_draft else ""
+
+    scope = _resolve_requirement_scope(
+        sess,
+        eff_draft,
+        explicit_subtask_id=explicit_subtask_id,
+        frozen_subtask_id=frozen_subtask_id,
+        title_hint=title_hint,
+    )
+    subtasks = scope["subtasks"]
+    active_sub = scope["active_subtask"]
+    resolved_sub_id = str(active_sub.get("id") or "") if isinstance(active_sub, dict) else ""
+
+    req_states = (
+        _evaluate_requirement_states(
+            sess,
+            eff_draft,
+            eff_sim,
+            explicit_subtask_id=explicit_subtask_id or (resolved_sub_id if mode == "archive" and resolved_sub_id else ""),
+            frozen_subtask_id=frozen_subtask_id,
+        )
+        if has_draft
+        else {"verified": [], "contradicted": [], "unverified": [], "items": [], "scope_id": resolved_sub_id or "global", "active_subtask": active_sub}
+    )
+
+    persisted_contra = _get_persisted_contradictions(sess, elec_fp, str(req_states.get("scope_id") or "global")) if has_draft else {}
+    contradicted = list(req_states.get("contradicted") or [])
+    if not contradicted and persisted_contra:
+        contradicted = list(persisted_contra.values())
+
+    def _is_mandatory_unverified(it: dict[str, Any]) -> bool:
+        if it.get("state") != "UNVERIFIED":
+            return False
+        if it.get("outside_active_subtask") or it.get("from_completed_subtask"):
+            return False
+        return str(it.get("kind") or "") in _MANDATORY_VERIFIABLE_REQ_KINDS
+
+    unverified_mandatory = [it for it in (req_states.get("items") or []) if _is_mandatory_unverified(it)]
+    spec_passed = bool(has_draft and tier == "SPEC_PASS" and not unres_obs and elec_fp not in cv_mm)
+    # In archive mode, non-counter/non-seq pure debounce boards still require SPEC_PASS from simulate_netlist
+    requirements_verified = bool(spec_passed and not contradicted and not unverified_mandatory)
+
+    # Bound anti-forgery verification for archived boards (closes P0-A for BOTH multi-subtask & single-task!)
+    def _validate_board_archive_evidence(
+        board_obj: dict[str, Any] | None,
+        *,
+        expected_subtask_id: str = "",
+        req_mand_map: dict[str, dict[str, Any]] | None = None,
+        ev_override: dict[str, Any] | None = None,
+        extra_ver_ids: set[str] | None = None,
+        cur_req_rev: int = 1,
+        expected_sub_rev: int | None = None,
+        expected_global_rev: int | None = None,
+    ) -> tuple[bool, bool, list[str]]:
+        if not isinstance(board_obj, dict):
+            return False, False, list((req_mand_map or {}).keys())
+        b_id = str(board_obj.get("board_id") or "")
+        b_net = board_obj.get("netlist")
+        recomputed_fp = (
+            _canonical_netlist_fp(b_net)
+            if isinstance(b_net, dict) and bool(b_net.get("components") or [])
+            else ""
+        )
+        stored_fp = str(board_obj.get("elec_fp") or "")
+        board_valid = bool(
+            b_id
+            and (not expected_subtask_id or str(board_obj.get("subtask_id") or "") == expected_subtask_id)
+            and str(board_obj.get("tier") or "") == "SPEC_PASS"
+            and bool(str(board_obj.get("svg") or "").strip())
+            and bool(recomputed_fp)
+            and stored_fp == recomputed_fp
+        )
+        ev_obj = ev_override if isinstance(ev_override, dict) else (board_obj.get("archive_evidence") if isinstance(board_obj.get("archive_evidence"), dict) else None)
+        ev_rev_raw = (ev_obj or {}).get("requirement_revision")
+        ev_rev = int(ev_rev_raw) if isinstance(ev_rev_raw, int) and not isinstance(ev_rev_raw, bool) else 0
+        req_rev_cur = max(1, int(cur_req_rev or 1))
+        if expected_subtask_id and expected_sub_rev is not None and expected_global_rev is not None:
+            ev_sr_raw = (ev_obj or {}).get("subtask_revision")
+            ev_gr_raw = (ev_obj or {}).get("global_revision")
+            ev_sr = int(ev_sr_raw) if isinstance(ev_sr_raw, int) and not isinstance(ev_sr_raw, bool) else 0
+            ev_gr = int(ev_gr_raw) if isinstance(ev_gr_raw, int) and not isinstance(ev_gr_raw, bool) else 0
+            if ev_sr > 0 and ev_gr > 0:
+                rev_ok = (1 <= ev_rev <= req_rev_cur) and (ev_sr == max(1, int(expected_sub_rev))) and (ev_gr == max(1, int(expected_global_rev)))
+            else:
+                rev_ok = (ev_rev == req_rev_cur)
+        else:
+            # Single-task board: exact equality blocks BOTH stale (0 / older) AND forged future (999) revisions!
+            rev_ok = (ev_rev == req_rev_cur)
+        ev_valid = bool(
+            ev_obj is not None
+            and board_valid
+            and str(ev_obj.get("board_id") or "") == b_id
+            and (not expected_subtask_id or str(ev_obj.get("subtask_id") or "") == expected_subtask_id)
+            and bool(recomputed_fp)
+            and str(ev_obj.get("elec_fp") or "") == recomputed_fp
+            and str(ev_obj.get("tier") or "") == "SPEC_PASS"
+            and rev_ok
+        )
+        ev_ver_ids = {str(x) for x in ((ev_obj or {}).get("verified_requirement_ids") or [])}
+        miss_ids: list[str] = []
+        for rid_m in (req_mand_map or {}):
+            if rid_m not in ev_ver_ids or (extra_ver_ids is not None and rid_m not in extra_ver_ids):
+                miss_ids.append(rid_m)
+        return board_valid, ev_valid, miss_ids
+
+    cur_req_rev_gate = max(1, _safe_int(((sess.get("task_requirements") or {}).get("revision")), 1))
+    cur_global_rev_gate = max(1, _safe_int(((sess.get("task_requirements") or {}).get("global_revision")), 1))
+    incomplete_legacy_subtasks: list[dict[str, Any]] = []
+    if mode == "final" and len(subtasks) >= 2:
+        boards_by_id = {
+            str(b.get("board_id") or ""): b
+            for b in (sess.get("completed_boards") or [])
+            if isinstance(b, dict) and b.get("board_id")
+        }
+        global_mand = [
+            r for r in (scope.get("global_requirements") or [])
+            if isinstance(r, dict) and str(r.get("kind") or "") in _MANDATORY_VERIFIABLE_REQ_KINDS and r.get("id")
+        ]
+        for st in subtasks:
+            if st.get("optional"):
+                continue
+            if st.get("status") == "completed":
+                st_id = str(st.get("id") or "")
+                b = boards_by_id.get(str(st.get("board_id") or ""))
+                ev = st.get("archive_evidence") if isinstance(st.get("archive_evidence"), dict) else None
+                ver_ids = {str(x) for x in (st.get("verified_requirement_ids") or [])}
+                req_mand_map: dict[str, dict[str, Any]] = {}
+                for r in list(st.get("requirements") or []) + global_mand:
+                    if isinstance(r, dict) and str(r.get("kind") or "") in _MANDATORY_VERIFIABLE_REQ_KINDS and r.get("id"):
+                        req_mand_map[str(r["id"])] = r
+                board_valid, ev_valid, missing_ids = _validate_board_archive_evidence(
+                    b,
+                    expected_subtask_id=st_id,
+                    req_mand_map=req_mand_map,
+                    ev_override=ev,
+                    extra_ver_ids=ver_ids,
+                    cur_req_rev=cur_req_rev_gate,
+                    expected_sub_rev=max(1, _safe_int(st.get("revision"), 1)),
+                    expected_global_rev=cur_global_rev_gate,
+                )
+                if missing_ids or not board_valid or not ev_valid:
+                    incomplete_legacy_subtasks.append({
+                        "id": st.get("id"),
+                        "index": st.get("index"),
+                        "title": st.get("title"),
+                        "missing_requirement_ids": missing_ids,
+                        "missing_labels": [str(req_mand_map[rid].get("label") or rid) for rid in missing_ids],
+                        "board_invalid": not board_valid,
+                        "evidence_invalid": not ev_valid,
+                    })
+    elif mode == "final" and not has_draft and bool(sess.get("completed_boards")):
+        # P0-A: Single-task archived board MUST also pass full recomputed netlist fingerprint, revision & mandatory requirement audit!
+        last_board = sess["completed_boards"][-1] if isinstance(sess["completed_boards"][-1], dict) else None
+        ext_mand_map = {
+            str(r["id"]): r
+            for r in ((sess.get("task_requirements") or {}).get("extracted_requirements") or [])
+            if isinstance(r, dict) and str(r.get("kind") or "") in _MANDATORY_VERIFIABLE_REQ_KINDS and r.get("id")
+        }
+        b_ok_s, ev_ok_s, miss_s = _validate_board_archive_evidence(
+            last_board,
+            expected_subtask_id="",
+            req_mand_map=ext_mand_map,
+            cur_req_rev=cur_req_rev_gate,
+        )
+        if miss_s or not b_ok_s or not ev_ok_s:
+            incomplete_legacy_subtasks.append({
+                "id": "single",
+                "index": 1,
+                "title": str((last_board or {}).get("title") or "已归档电路"),
+                "missing_requirement_ids": miss_s,
+                "missing_labels": [str(ext_mand_map[rid].get("label") or rid) for rid in miss_s],
+                "board_invalid": not b_ok_s,
+                "evidence_invalid": not ev_ok_s,
+            })
+
+    # Determine pending required subtasks
+    pending_req_subtasks = [s for s in subtasks if not s.get("optional") and s.get("status") != "completed"] if len(subtasks) >= 2 else []
+    delivery_complete = False
+    block_code = ""
+    block_reasons: list[str] = []
+    if mode == "archive":
+        if tier == "SPEC_FAIL" or unres_obs or (elec_fp in cv_mm) or contradicted:
+            block_code = "SPEC_VALIDATION_FAILED"
+            block_reasons.append("当前子板存在未通过断言、需求矛盾或外部交叉验证不一致（SPEC_FAIL）")
+        elif unverified_mandatory:
+            block_code = "REQUIREMENT_UNVERIFIED"
+            block_reasons.extend(str(it.get("label") or it.get("id")) for it in unverified_mandatory)
+        elif not spec_passed:
+            # P0-01: SIM_ONLY / ERC_ONLY / UNVALIDATED must NEVER pass archive gate!
+            block_code = "SPEC_PASS_REQUIRED"
+            block_reasons.append(f"当前子板尚未达成带断言的 SPEC_PASS（当前层级 {tier}），禁止归档拆板")
+        else:
+            delivery_complete = True
+    else:
+        if incomplete_legacy_subtasks:
+            block_code = "REQUIREMENT_UNVERIFIED"
+            for lst in incomplete_legacy_subtasks:
+                if lst["missing_labels"]:
+                    block_reasons.append(f"子题{lst.get('index')}历史归档缺少验证证据（{'、'.join(lst['missing_labels'][:4])}）")
+                else:
+                    block_reasons.append(f"子题{lst.get('index')}历史归档缺少有效 SPEC_PASS 图纸或绑定证据")
+        if len(subtasks) >= 2:
+            if len(pending_req_subtasks) >= 2:
+                block_code = block_code or "SUBTASKS_INCOMPLETE"
+                block_reasons.append(f"尚有 {len(pending_req_subtasks)} 道必做子题未完成")
+            elif len(pending_req_subtasks) == 1:
+                rem_sub = pending_req_subtasks[0]
+                if not has_draft:
+                    block_code = block_code or "SUBTASKS_INCOMPLETE"
+                    block_reasons.append(f"子题{rem_sub.get('index')}尚未搭建")
+                elif not isinstance(active_sub, dict) or str(active_sub.get("id") or "") != str(rem_sub.get("id") or ""):
+                    # P0-02: Optional or mismatched subtask board CANNOT substitute for the remaining required subtask!
+                    block_code = block_code or "SUBTASKS_INCOMPLETE"
+                    block_reasons.append(f"当前工作板对应「{(active_sub or {}).get('title', '其它子题')}」，不能替代剩余必做子题{rem_sub.get('index')}（{rem_sub.get('title', '')}）")
+                else:
+                    rem_states = _evaluate_requirement_states(sess, eff_draft, eff_sim, explicit_subtask_id=str(rem_sub["id"]))
+                    rem_contra = list(rem_states.get("contradicted") or [])
+                    rem_unv = [it for it in (rem_states.get("items") or []) if _is_mandatory_unverified(it)]
+                    if rem_contra or tier == "SPEC_FAIL" or unres_obs or (elec_fp in cv_mm):
+                        block_code = "SPEC_VALIDATION_FAILED"
+                        block_reasons.append("当前工作板存在未通过断言或需求矛盾")
+                    elif rem_unv:
+                        block_code = block_code or "REQUIREMENT_UNVERIFIED"
+                        block_reasons.extend(str(it.get("label") or it.get("id")) for it in rem_unv)
+                        unverified_mandatory = rem_unv
+                    elif not spec_passed:
+                        block_code = block_code or "SPEC_PASS_REQUIRED"
+                        block_reasons.append(f"当前工作板尚未达成 SPEC_PASS（当前层级 {tier}）")
+            else:
+                if has_draft and (contradicted or unverified_mandatory or not spec_passed):
+                    block_code = block_code or ("REQUIREMENT_UNVERIFIED" if unverified_mandatory else ("SPEC_PASS_REQUIRED" if not spec_passed and tier != "SPEC_FAIL" else "SPEC_VALIDATION_FAILED"))
+        elif has_draft:
+            if contradicted or tier == "SPEC_FAIL" or unres_obs or (elec_fp in cv_mm):
+                block_code = "SPEC_VALIDATION_FAILED"
+            elif unverified_mandatory:
+                block_code = "REQUIREMENT_UNVERIFIED"
+                block_reasons.extend(str(it.get("label") or it.get("id")) for it in unverified_mandatory)
+            elif not spec_passed:
+                block_code = "SPEC_PASS_REQUIRED"
+                block_reasons.append(f"当前电路尚未达成 SPEC_PASS（当前层级 {tier}）")
+        elif incomplete_legacy_subtasks:
+            block_code = "REQUIREMENT_UNVERIFIED"
+            for lst in incomplete_legacy_subtasks:
+                if lst["missing_labels"]:
+                    block_reasons.append(f"已归档电路缺少最新需求验证证据（{'、'.join(lst['missing_labels'][:4])}）")
+                else:
+                    block_reasons.append("已归档电路缺少有效的网表指纹/需求版本/SPEC_PASS 证据")
+        delivery_complete = not block_code and (
+            (not has_draft and bool(sess.get("completed_boards")) and not pending_req_subtasks and not incomplete_legacy_subtasks)
+            or (has_draft and requirements_verified and int(sess.get("rendered_rev") or -1) == int(sess.get("netlist_rev") or 0) and not incomplete_legacy_subtasks and len(pending_req_subtasks) <= 1)
+        )
+
+    return {
+        "mode": mode,
+        "scope_id": str(req_states.get("scope_id") or resolved_sub_id or "global"),
+        "active_subtask": active_sub,
+        "subtask_id": resolved_sub_id,
+        "tier": tier,
+        "spec_passed": spec_passed,
+        "requirements_verified": requirements_verified,
+        "delivery_complete": delivery_complete,
+        "contradicted": contradicted,
+        "unverified_mandatory": unverified_mandatory,
+        "incomplete_legacy_subtasks": incomplete_legacy_subtasks,
+        "pending_required_subtasks": pending_req_subtasks,
+        "req_states": req_states,
+        "block_code": block_code,
+        "block_reasons": block_reasons,
+    }
+
+
+def _build_unverified_fix_hint(unverified_items: list[dict[str, Any]], *, board_is_empty: bool = False) -> str:
+    """Build actionable, non-misleading guidance for REQUIREMENT_UNVERIFIED (never suggest empty-board tools on non-empty boards!)."""
+    tips: list[str] = []
+    kinds = {str(it.get("kind") or "") for it in unverified_items}
+    if "required_structure" in kinds or "debounce" in kinds:
+        tips.append("与非门 RS 消抖须用两个交叉耦合 2 输入与非门（如 74HC00 U1A/U1B：Y 互接对方输入）配合两个独立低有效触点 S_N/R_N")
+    if "required_device" in kinds:
+        chips_s = "、".join(
+            str(it.get("id") or "").split(":")[1] if str(it.get("id") or "").startswith("req_dev:") and len(str(it.get("id") or "").split(":")) >= 2 else str(it.get("id") or "")
+            for it in unverified_items if it.get("kind") == "required_device"
+        )
+        tips.append(f"指定器件 {chips_s} 必须实际接入输出通路并参与目标功能（不能闲置凑数或用其他器件顶替）")
+    if "counter_dir" in kinds:
+        tips.append("请附带匹配物理电路的 output_vector_sequence 或 state_sequence 覆盖完整状态循环，核对异步级联 Q_N(加法)/Q(减法) 极性")
+    if "freq_div" in kinds:
+        tips.append("请用 freq_div 断言（默认 require_uniform_edges=true）验证目标输出")
+    if "lamp_count" in kinds or "lamp_pattern" in kinds or "shift_dir" in kinds:
+        tips.append("多灯流水请接足独立 LED 并用规范顺序的 output_vector_sequence 联合校验亮灭数量与循环移位方向")
+    if "output_vector_sequence" in kinds:
+        tips.append("请严格按用户指定的输出端口顺序与期望向量序列提交 output_vector_sequence 断言并全部通过")
+    if board_is_empty:
+        tips.append("当前为空板，可按需使用 build_seq_module 或 patch_netlist 搭建。")
+    else:
+        tips.append("当前工作板非空，请优先用 patch_netlist 原地修复（不要直接调用要求空板的 build_seq_module，以免报 BOARD_NOT_EMPTY）。")
+    return "；".join(tips)
+
+
 def _build_deterministic_delivery_fact_card(sess: dict[str, Any]) -> str:
     """Build a concise, 100% deterministic engineering verification card from backend evidence (never LLM memory)."""
     if not isinstance(sess, dict):
@@ -5341,11 +8020,11 @@ def _build_deterministic_delivery_fact_card(sess: dict[str, Any]) -> str:
     if contradicted_reqs:
         task_accept_zh = f"未通过（{len(contradicted_reqs)} 项题目要求与仿真结果直接矛盾）"
     elif tier == "SPEC_PASS" and verified_reqs and not unverified_reqs:
-        task_accept_zh = "已全部通过（全部提取题目要求均有正向仿真证据）"
+        task_accept_zh = "REQUIREMENTS_VERIFIED（全部提取题目要求均有正向仿真证据）"
     elif tier == "SPEC_PASS" and unverified_reqs:
-        task_accept_zh = f"未完全验收（局部断言通过，但仍有 {len(unverified_reqs)} 项题目要求未验证）"
+        task_accept_zh = f"SPEC_PASS · 未完全验收（仍有 {len(unverified_reqs)} 项题目要求未验证，不可正式归档或宣称完成）"
     elif tier == "SPEC_PASS":
-        task_accept_zh = "局部断言已通过"
+        task_accept_zh = "SPEC_PASS（局部断言已通过）"
     else:
         task_accept_zh = f"未通过（当前层级 {tier}）"
 
@@ -5589,6 +8268,21 @@ def _sync_task_checklist(sess: dict[str, Any], user_text: str = "", *, mutate: b
         req_seqs = _extract_required_output_sequences(seed)
         ext_reqs = _extract_general_requirements(seed)
         subtasks_ext = _extract_subtasks(seed)
+        global_reqs_init: list[dict[str, Any]] = []
+        global_lines_init: list[str] = []
+        if len(subtasks_ext) >= 2:
+            # P0-F: Capture first-turn global preamble before the first subtask marker!
+            seed_body = re.sub(r"请按「[^」]{1,80}」的规范设计电路并完成仿真与出图[：:]\s*", "", seed).strip() or seed
+            m_first_sub = re.search(
+                r"(?:[1-9](?:\.(?!\d)|[、\)）])|[（(][1-9][）)]|第[一二三四五六七八九\d]+[小]?题|子题\s*[1-9])",
+                seed_body,
+            )
+            if m_first_sub and m_first_sub.start() > 0:
+                preamble_txt = seed_body[:m_first_sub.start()].strip(" \t\r\n。；;：:")
+                if len(preamble_txt) >= 4:
+                    global_reqs_init = _extract_general_requirements(preamble_txt)
+                    if global_reqs_init or re.search(r"(?:所有|全部|每道|每个|全局|默认|必须|禁止|要求)", preamble_txt):
+                        global_lines_init = [preamble_txt]
         reqs = {
             "display_required": bool(_DISPLAY_REQ_RE.search(seed) and not _CANCEL_DISPLAY_RE.search(seed)),
             "requires_seg7": bool(_SEG7_REQ_RE.search(seed)),
@@ -5596,8 +8290,11 @@ def _sync_task_checklist(sess: dict[str, Any], user_text: str = "", *, mutate: b
             "requires_output_sequence": bool(req_seqs),
             "required_output_sequences": req_seqs,
             "extracted_requirements": ext_reqs,
+            "global_requirements": global_reqs_init,
+            "global_clarification_lines": global_lines_init,
             "subtasks": subtasks_ext,
             "revision": 1,
+            "global_revision": 1,
         }
         if mutate and len(subtasks_ext) >= 2 and not sess.get("active_subtask_id"):
             sess["active_subtask_id"] = str(subtasks_ext[0]["id"])
@@ -5612,27 +8309,37 @@ def _sync_task_checklist(sess: dict[str, Any], user_text: str = "", *, mutate: b
             if utxt not in prev_full:
                 sess["full_requirement_text"] = (f"{prev_full}\n{utxt}".strip() if prev_full else utxt)
         changed_req = False
-        if _CANCEL_DISPLAY_RE.search(utxt):
-            reqs["display_required"] = False
-            reqs["requires_seg7"] = False
-            changed_req = True
-        elif _DISPLAY_REQ_RE.search(utxt):
-            reqs["display_required"] = True
-            if _SEG7_REQ_RE.search(utxt):
-                reqs["requires_seg7"] = True
-            changed_req = True
-        if _SELF_START_REQ_RE.search(utxt):
-            reqs["requires_self_start"] = True
-            changed_req = True
-        new_seqs = _extract_required_output_sequences(utxt)
-        if new_seqs:
-            merged_seqs = list(reqs.get("required_output_sequences") or [])
-            for ns in new_seqs:
-                if ns not in merged_seqs:
-                    merged_seqs.append(ns)
-            reqs["requires_output_sequence"] = True
-            reqs["required_output_sequences"] = merged_seqs[:8]
-            changed_req = True
+        changed_global = False
+        subs_now = reqs.get("subtasks") if isinstance(reqs.get("subtasks"), list) else []
+        raw_chunks_fu = re.split(r"(?=(?:子题|第)\s*[一二三四五六七八九\d]+\s*[小]?题?)", utxt) if len(subs_now) >= 2 else []
+        marker_chunks_fu = [c.strip(" \t\r\n，,。；;") for c in raw_chunks_fu if re.match(r"^(?:子题|第)\s*[一二三四五六七八九\d]+", c.strip())]
+        is_pure_targeted_fu = bool(len(subs_now) >= 2 and marker_chunks_fu and not re.search(r"(?:所有|全部|每道|每个)(?:子题|电路|题)", utxt))
+        if not is_pure_targeted_fu:
+            if _CANCEL_DISPLAY_RE.search(utxt):
+                reqs["display_required"] = False
+                reqs["requires_seg7"] = False
+                changed_req = True
+                changed_global = True
+            elif _DISPLAY_REQ_RE.search(utxt):
+                reqs["display_required"] = True
+                if _SEG7_REQ_RE.search(utxt):
+                    reqs["requires_seg7"] = True
+                changed_req = True
+                changed_global = True
+            if _SELF_START_REQ_RE.search(utxt):
+                reqs["requires_self_start"] = True
+                changed_req = True
+                changed_global = True
+            new_seqs = _extract_required_output_sequences(utxt)
+            if new_seqs:
+                merged_seqs = list(reqs.get("required_output_sequences") or [])
+                for ns in new_seqs:
+                    if ns not in merged_seqs:
+                        merged_seqs.append(ns)
+                reqs["requires_output_sequence"] = True
+                reqs["required_output_sequences"] = merged_seqs[:8]
+                changed_req = True
+                changed_global = True
         new_ext = _extract_general_requirements(utxt)
         if new_ext:
             cur_ext = [r for r in (reqs.get("extracted_requirements") or []) if isinstance(r, dict)]
@@ -5642,9 +8349,73 @@ def _sync_task_checklist(sess: dict[str, Any], user_text: str = "", *, mutate: b
                     cur_ext.append(ne)
                     cur_ids.add(str(ne.get("id") or ""))
                     changed_req = True
-            reqs["extracted_requirements"] = cur_ext[:16]
+            reqs["extracted_requirements"] = cur_ext[:24]
+            # P0-F: Route follow-up requirements accurately (multi-target split vs single-subtask vs global!)
+            if len(subs_now) >= 2:
+                lead_chunk = raw_chunks_fu[0].strip(" \t\r\n，,。；;") if (raw_chunks_fu and not re.match(r"^(?:子题|第)\s*[一二三四五六七八九\d]+", raw_chunks_fu[0].strip())) else ""
+                if is_pure_targeted_fu:
+                    if lead_chunk:
+                        lead_reqs = _extract_general_requirements(lead_chunk)
+                        if lead_reqs:
+                            g_reqs = [r for r in (reqs.get("global_requirements") or []) if isinstance(r, dict)]
+                            g_ids = {str(r.get("id") or "") for r in g_reqs}
+                            for lr in lead_reqs:
+                                if str(lr.get("id") or "") not in g_ids:
+                                    g_reqs.append(copy.deepcopy(lr))
+                                    g_ids.add(str(lr.get("id") or ""))
+                                    changed_req = True
+                                    changed_global = True
+                            reqs["global_requirements"] = g_reqs
+                    for mc in marker_chunks_fu:
+                        tgt_m = re.match(r"^(?:子题|第)\s*([一二三四五六七八九\d]+)\s*[小]?题?", mc)
+                        if not tgt_m:
+                            continue
+                        tgt_idx = _cn_or_int(tgt_m.group(1))
+                        target_sub = next((s for s in subs_now if isinstance(s, dict) and int(s.get("index") or -1) == tgt_idx), None)
+                        if target_sub is None:
+                            continue
+                        chunk_reqs = _extract_general_requirements(mc)
+                        sub_changed = False
+                        if chunk_reqs:
+                            st_reqs = [r for r in (target_sub.get("requirements") or []) if isinstance(r, dict)]
+                            st_ids = {str(r.get("id") or "") for r in st_reqs}
+                            for ce_r in chunk_reqs:
+                                if str(ce_r.get("id") or "") not in st_ids:
+                                    st_reqs.append(copy.deepcopy(ce_r))
+                                    st_ids.add(str(ce_r.get("id") or ""))
+                                    changed_req = True
+                                    sub_changed = True
+                            target_sub["requirements"] = st_reqs
+                        if sub_changed:
+                            target_sub["revision"] = int(target_sub.get("revision") or 1) + 1
+                        prev_st_txt = str(target_sub.get("source_text") or "")
+                        if mc not in prev_st_txt:
+                            target_sub["source_text"] = f"{prev_st_txt}\n{mc}".strip()
+                else:
+                    g_reqs = [r for r in (reqs.get("global_requirements") or []) if isinstance(r, dict)]
+                    g_ids = {str(r.get("id") or "") for r in g_reqs}
+                    for ne in new_ext:
+                        if str(ne.get("id") or "") not in g_ids:
+                            g_reqs.append(copy.deepcopy(ne))
+                            g_ids.add(str(ne.get("id") or ""))
+                            changed_req = True
+                            changed_global = True
+                    reqs["global_requirements"] = g_reqs
+                    g_lines = list(reqs.get("global_clarification_lines") or [])
+                    if utxt not in g_lines:
+                        g_lines.append(utxt)
+                    reqs["global_clarification_lines"] = g_lines
+        elif len(subs_now) >= 2 and not re.search(r"(?:子题|第)\s*[一二三四五六七八九\d]+\s*[小]?题?", utxt):
+            # Preserve general prose clarifications without leaking single-subtask targeting
+            if re.search(r"(?:所有|全部|全局|默认|必须|禁止|要求)", utxt):
+                g_lines = list(reqs.get("global_clarification_lines") or [])
+                if utxt not in g_lines:
+                    g_lines.append(utxt)
+                reqs["global_clarification_lines"] = g_lines
         if changed_req:
             reqs["revision"] = int(reqs.get("revision") or 1) + 1
+        if changed_global:
+            reqs["global_revision"] = int(reqs.get("global_revision") or 1) + 1
 
     if not reqs and not by_id:
         return []
@@ -5690,7 +8461,7 @@ def _sync_task_checklist(sess: dict[str, Any], user_text: str = "", *, mutate: b
             sess.get("last_sim") if isinstance(sess.get("last_sim"), dict) else None
         )
         elec_fp_cl = _canonical_netlist_fp(draft) if isinstance(draft, dict) and comps else None
-        ss_ok = (sess.get("verified_self_start") or {}).get(elec_fp_cl) is True
+        ss_ok = _get_scoped_self_start(sess.get("verified_self_start"), sess, elec_fp_cl) is True
         disp_block = _evaluate_display_gate(sess, last_s, elec_fp=elec_fp_cl)
         has_unres_obs = bool(sess.get("session_failed_obligations"))
         if val_tier == "SPEC_PASS" and (not req_ss or ss_ok) and disp_block is None and not has_unres_obs:
@@ -7717,7 +10488,7 @@ def _execute_tool(
                 new_names = {item["net"] for item in patch["connect"]} - old_names
                 result.update(details, added_components=patch["add_components"],
                               components_added=len(patch["add_components"]), nets_added=len(new_names),
-                              self_verified=arguments["kind"] == "counter_stage" or bool(result.get("erc_ok")))
+                              self_verified=arguments["kind"] != "display_driver" or bool(result.get("erc_ok")))
                 if not apply_flag:
                     result["progress"] = False
                     meta["progress"] = False
@@ -7981,6 +10752,16 @@ def _execute_tool(
                 f"当前任务含半整数分频目标 ({frac_divs_vl[0]} 分频)：组合谓词仅覆盖状态译码，"
                 "等间隔半整数分频须拆分「状态循环 → 输出译码 → 半周期/双沿相位整形」（可调用 verify_logic(mode='timing_plan', divisor=...) 查看半拍约束）。"
             )
+        if (mode_l == "timing_plan" and res.get("ok") and not comps_vl
+                and res.get("require_uniform_edges") and res.get("recommended_state_modulus", 17) <= 16
+                and res.get("exact_half_cycle_duty_achievable") is not False):
+            inv_vl = _effective_session_inventory(sess)
+            if all(inv_vl.get(chip) != 0 for chip in ("74HC161", "74HC74")):
+                params = {"kind": "frequency_divider", "divisor": res["divisor"], "output": "OUT"}
+                if arguments.get("duty_cycle") is not None:
+                    params["duty_cycle"] = arguments["duty_cycle"]
+                linkage["note"] = "推导未接线。若允许 74HC161 配合 74HC74 和门电路，可使用 build_seq_module(kind='frequency_divider', ...) 生成分频级网表，再自行调用 simulate_netlist 附带 freq_div 断言完成验收。"
+                linkage["suggested_tool"] = {"name": "build_seq_module", "arguments": params}
         res = {**res, "netlist_linkage": linkage}
         return (
             res,
@@ -8229,7 +11010,7 @@ def _execute_tool(
         )
         resolved_sub_id = str(matched_sub.get("id") or "") if isinstance(matched_sub, dict) else ""
         sim_for_ab = sess.get("validated_sim") if isinstance(sess.get("validated_sim"), dict) else sess.get("last_sim")
-        _, req_contra_ab_fail = _commit_requirement_contradictions(
+        req_states_ab, req_contra_ab_fail = _commit_requirement_contradictions(
             sess,
             draft_ab,
             sim_for_ab,
@@ -8237,20 +11018,53 @@ def _execute_tool(
             explicit_subtask_id=resolved_sub_id,
             run_diagnostic_probe=False,
         )
-        tier_ab = _get_validation_tier(sess, draft_ab)
-        unres_obs_ab = [o for o in (sess.get("session_failed_obligations") or []) if isinstance(o, dict)]
-        cv_mm_ab = sess.get("cross_verify_mismatches") if isinstance(sess.get("cross_verify_mismatches"), dict) else {}
-        req_contra_ab = req_contra_ab_fail or _get_persisted_contradictions(sess, elec_fp_ab, resolved_sub_id or "global")
-        if tier_ab == "SPEC_FAIL" or unres_obs_ab or (elec_fp_ab in cv_mm_ab) or bool(req_contra_ab):
+        gate_ab = _evaluate_delivery_gate(
+            sess,
+            draft_ab,
+            sim_for_ab,
+            mode="archive",
+            explicit_subtask_id=resolved_sub_id,
+            title_hint=board_title,
+        )
+        tier_ab = gate_ab["tier"]
+        if not gate_ab.get("delivery_complete"):
+            if gate_ab["block_code"] == "SPEC_VALIDATION_FAILED" or bool(req_contra_ab_fail):
+                return (
+                    {
+                        "ok": False,
+                        "code": "SPEC_VALIDATION_FAILED",
+                        "error": "当前子板存在未通过断言、需求矛盾或外部交叉验证不一致（SPEC_FAIL），严禁归档拆板逃避修复！",
+                        "hint": "请先修复当前子板并通过 simulate_netlist + render_schematic 后再归档。",
+                    },
+                    None,
+                    {"ok": False, "summary": "已拦截归档：当前子板存在 SPEC_FAIL", "progress": False},
+                )
+            if gate_ab["block_code"] == "REQUIREMENT_UNVERIFIED":
+                unv_items = gate_ab["unverified_mandatory"]
+                unv_labels = [str(it.get("label") or it.get("id")) for it in unv_items]
+                return (
+                    {
+                        "ok": False,
+                        "code": "REQUIREMENT_UNVERIFIED",
+                        "subtask_id": resolved_sub_id,
+                        "unverified_requirements": unv_items,
+                        "error": f"当前子板尚未完成以下必需需求的正向核验，禁止归档拆板：{'、'.join(unv_labels)}。",
+                        "hint": _build_unverified_fix_hint(unv_items, board_is_empty=False),
+                    },
+                    None,
+                    {"ok": False, "summary": f"已拦截归档：存在未核验必需需求（{len(unv_items)} 项）", "progress": False},
+                )
             return (
                 {
                     "ok": False,
-                    "code": "SPEC_VALIDATION_FAILED",
-                    "error": "当前子板存在未通过断言、需求矛盾或外部交叉验证不一致（SPEC_FAIL），严禁归档拆板逃避修复！",
-                    "hint": "请先修复当前子板并通过 simulate_netlist + render_schematic 后再归档。",
+                    "code": "SPEC_PASS_REQUIRED",
+                    "subtask_id": resolved_sub_id,
+                    "tier": tier_ab,
+                    "error": f"当前子板尚未达成带功能断言的正式仿真验收（当前层级 {tier_ab}，须达成 SPEC_PASS 后再归档拆板）。",
+                    "hint": "请调用 simulate_netlist 附带与当前子题匹配的 assertions 通过 SPEC_PASS 并调用 render_schematic 后再归档。",
                 },
                 None,
-                {"ok": False, "summary": "已拦截归档：当前子板存在 SPEC_FAIL", "progress": False},
+                {"ok": False, "summary": f"已拦截归档：须达成 SPEC_PASS（当前 {tier_ab}）", "progress": False},
             )
         boards_list = sess.setdefault("completed_boards", [])
         if len(boards_list) >= 12:
@@ -8287,6 +11101,33 @@ def _execute_tool(
         board_idx = len(boards_list) + 1
         board_id = f"board_{board_idx}"
         board_fc = _build_deterministic_delivery_fact_card(sess)
+        verified_ab = {
+            it["id"] for it in req_states_ab.get("items", [])
+            if it.get("state") == "VERIFIED" and not it.get("from_completed_subtask")
+        }
+        req_scope_ab = _resolve_requirement_scope(sess, draft_ab, explicit_subtask_id=resolved_sub_id)
+        if isinstance(matched_sub, dict):
+            ver_req_ids_ab = [req["id"] for req in matched_sub.get("requirements", []) if req.get("id") in verified_ab]
+            for g_req in (req_scope_ab.get("global_requirements") or []):
+                gid = str(g_req.get("id") or "")
+                if gid and gid in verified_ab and gid not in ver_req_ids_ab:
+                    ver_req_ids_ab.append(gid)
+        else:
+            ver_req_ids_ab = [
+                str(r.get("id")) for r in (req_scope_ab.get("effective_requirements") or [])
+                if isinstance(r, dict) and r.get("id") and str(r.get("id")) in verified_ab
+            ]
+        cur_reqs_ab = sess.get("task_requirements") if isinstance(sess.get("task_requirements"), dict) else {}
+        archive_ev_ab: dict[str, Any] = {
+            "board_id": board_id,
+            "subtask_id": resolved_sub_id,
+            "elec_fp": elec_fp_ab,
+            "tier": tier_ab,
+            "requirement_revision": int(cur_reqs_ab.get("revision") or 1),
+            "global_revision": int(cur_reqs_ab.get("global_revision") or 1),
+            "subtask_revision": int(matched_sub.get("revision") or 1) if isinstance(matched_sub, dict) else 0,
+            "verified_requirement_ids": list(ver_req_ids_ab),
+        }
         board_entry: dict[str, Any] = {
             "board_id": board_id,
             "index": board_idx,
@@ -8298,6 +11139,7 @@ def _execute_tool(
             "netlist_rev": cur_rev_ab,
             "elec_fp": elec_fp_ab,
             "tier": tier_ab,
+            "archive_evidence": copy.deepcopy(archive_ev_ab),
             "fact_card": board_fc,
             "inventory_usage": copy.deepcopy(inv_ab.get("usage") or {}),
             "netlist": copy.deepcopy(draft_ab),
@@ -8315,6 +11157,8 @@ def _execute_tool(
         next_pending_sub: dict[str, Any] | None = None
         if isinstance(matched_sub, dict):
             matched_sub["status"] = "completed"
+            matched_sub["verified_requirement_ids"] = list(ver_req_ids_ab)
+            matched_sub["archive_evidence"] = copy.deepcopy(archive_ev_ab)
             matched_sub["board_id"] = board_id
             for st_n in subtasks_ab:
                 if st_n.get("status") != "completed":
@@ -8343,6 +11187,11 @@ def _execute_tool(
             sess["last_cross_verify"] = None
             sess["best_known_checkpoint"] = None
             sess["draft_checkpoints"] = []
+            # P1-02: Clear board-scoped positive evidence caches so next subtask with same netlist starts fresh!
+            sess["verified_assertions_by_fp"] = {}
+            sess["verified_output_sequences"] = {}
+            sess["verified_output_sequence_evidence"] = {}
+            sess["verified_self_start"] = {}
             _bump_sim_evidence_epoch(sess)
         board_payload = {
             "board": copy.deepcopy(board_entry),
@@ -8350,11 +11199,9 @@ def _execute_tool(
             "subtasks": copy.deepcopy(subtasks_ab),
             "cleared_draft": bool(clear_draft_v),
         }
-        next_hint = (
-            f" 下一个待完成子题：子题 {next_pending_sub.get('index')}（{next_pending_sub.get('title')}）。"
-            if isinstance(next_pending_sub, dict)
-            else ""
-        )
+        next_hint = ""
+        if isinstance(next_pending_sub, dict):
+            next_hint = f" 下一个待完成子题：子题 {next_pending_sub.get('index')}（{next_pending_sub.get('title')}）。"
         return (
             {
                 "ok": True,
@@ -8996,6 +11843,17 @@ def _execute_tool(
             if not osc_chk.get("ok"):
                 h_osc = osc_chk.get("hard_oscillations") or []
                 first_h = h_osc[0] if h_osc else {}
+                osc_scope = _resolve_requirement_scope(sess, norm_netlist)
+                osc_kinds = {str(r.get("kind") or "") for r in (osc_scope.get("effective_requirements") or []) if isinstance(r, dict)}
+                has_nand_comp = any(str(c.get("chip") or "").upper() in ("74HC00", "74HC01", "74HC03") for c in (norm_netlist.get("components") or []) if isinstance(c, dict))
+                if ("debounce" in osc_kinds or "required_structure" in osc_kinds) and has_nand_comp:
+                    osc_hint = (
+                        "当前处于与非门 RS 锁存器/消抖上下文：单门输出不能回接自身输入（会导致自激振荡）。"
+                        "正确接法是两个 2 输入与非门交叉耦合（U1A.Y→U1B.B、U1B.Y→U1A.B，另一输入端分别接独立低有效触点 S_N 与 R_N），"
+                        "不要为此改换成 D 触发器顶替与非门结构。"
+                    )
+                else:
+                    osc_hint = "组合门输出不能直接回接自身输入或构成无稳定解的奇数级反相振荡环。请检查交叉耦合/连线极性（RS 锁存器须两门互接且双端独立输入），或确属时序电路时经寄存器切断反馈。"
                 return (
                     {
                         "ok": False,
@@ -9006,7 +11864,7 @@ def _execute_tool(
                         "cycle": first_h.get("cycle") or [],
                         "hard_oscillations": h_osc[:4],
                         "error": f"补丁已原子拒收（草稿保持在 rev {cur_rev} 未受污染）：{first_h.get('message') or '检测到无稳定解的组合反馈振荡环路'}",
-                        "hint": "组合门输出不能直接回接自身输入或构成无稳定解的奇数级反相振荡环。请检查连线极性或经时序寄存器切断反馈。",
+                        "hint": osc_hint,
                     },
                     None,
                     {
@@ -9581,7 +12439,36 @@ def _execute_tool(
                 {"ok": False, "summary": "cross_verify_backend 参数非法", "progress": False},
             )
 
+        raw_vecs_arg = arguments.get("vectors")
+        if "vectors" in arguments and raw_vecs_arg is not None and (
+            not isinstance(raw_vecs_arg, list) or any(not isinstance(v_it, dict) for v_it in raw_vecs_arg)
+        ):
+            return (
+                {
+                    "ok": False,
+                    "code": "INVALID_PARAM_TYPE",
+                    "netlist_rev": int(sess.get("netlist_rev", 0)),
+                    "simulated": False,
+                    "error": "vectors 必须是激励对象数组（list[dict]），每个元素须为输入字典，例如 [{'X': 0}, {'X': 1}]。",
+                },
+                None,
+                {"ok": False, "summary": "vectors 参数类型错误", "progress": False},
+            )
+
         assertions = arguments.get("assertions")
+        if "assertions" in arguments and assertions is not None and not isinstance(assertions, list):
+            return (
+                {
+                    "ok": False,
+                    "code": "ASSERTION_BINDING_ERROR",
+                    "netlist_rev": int(sess.get("netlist_rev", 0)),
+                    "simulated": False,
+                    "error": f"assertions 必须是断言对象数组（list），不能传入 {type(assertions).__name__}（可能发生了 JSON 字符串嵌套或截断）。",
+                    "hint": "请将 assertions 修正为标准 JSON 数组（例如 [{'type':'output_sequence','output':'Y','expected':'...','when_inputs':{'X':0}}]）后重试。",
+                },
+                None,
+                {"ok": False, "summary": "assertions 参数类型非法", "progress": False},
+            )
         if isinstance(assertions, list) and assertions:
             lv_mod_pre = _import_logic_verifier()
             pre_chk = lv_mod_pre.precheck_spec_assertions(norm_netlist, assertions)
@@ -9710,15 +12597,31 @@ def _execute_tool(
 
         assertions = arguments.get("assertions")
         spec_check: dict[str, Any] | None = None
+        acceptance_config_err: dict[str, Any] | None = None
         if isinstance(assertions, list) and assertions and erc_ok and sim_ok:
             lv_mod = _import_logic_verifier()
             spec_check = lv_mod.evaluate_spec_assertions(sim_res, assertions)
+            spec_check, acceptance_config_err = _annotate_acceptance_config_issues(
+                sess,
+                norm_netlist,
+                assertions,
+                spec_check,
+                sim_res,
+                sim_vectors,
+                cycles,
+                reset_cycles,
+                sim_vector_layout,
+            )
 
         failed_keys = [str(k) for k in (sess.get("failed_spec_keys") or [])]
-        failed_asserts_map: dict[str, list[str]] = dict(sess.get("failed_spec_assertions") or {})
-        session_obligations: list[dict[str, Any]] = [
+        raw_failed_map: dict[str, list[str]] = dict(sess.get("failed_spec_assertions") or {})
+        raw_session_obs: list[dict[str, Any]] = [
             o for o in (sess.get("session_failed_obligations") or []) if isinstance(o, dict)
         ]
+        # P1-03: Migrate any legacy unnormalized obligation/assertion signatures consistently!
+        session_obligations, failed_asserts_map = _normalize_session_obligations(raw_session_obs, raw_failed_map)
+        cur_sim_scope_id = _resolve_requirement_scope(sess, norm_netlist)["scope_id"]
+        cur_sim_board_ep = max(0, _safe_int(sess.get("board_epoch"), 0))
         previously_failed_spec = False
         weaker_assertion_blocked = False
         contract_drift: dict[str, Any] | None = None
@@ -9726,8 +12629,24 @@ def _execute_tool(
         unknown_outputs = _extract_all_unknown_outputs(sim_res) if (erc_ok and sim_ok) else []
         req_out_seq_missing: list[str] = []
         if spec_check is not None and erc_ok and sim_ok:
-            _record_verified_sequences_from_assertions(sess, elec_fp, assertions, spec_check)
-            _record_verified_self_start_from_assertions(sess, elec_fp, assertions, spec_check, sim_res)
+            _record_verified_sequences_from_assertions(
+                sess,
+                elec_fp,
+                assertions,
+                spec_check,
+                scope_id=cur_sim_scope_id,
+                board_epoch=cur_sim_board_ep,
+                sim_res=sim_res,
+            )
+            _record_verified_self_start_from_assertions(
+                sess,
+                elec_fp,
+                assertions,
+                spec_check,
+                sim_res,
+                scope_id=cur_sim_scope_id,
+                board_epoch=cur_sim_board_ep,
+            )
             if isinstance(assertions, list) and spec_check.get("status") == "SPEC_PASS":
                 run_ep_now = int(sess.get("sim_evidence_epoch") or 0) + 1
                 va_map = dict(sess.get("verified_assertions_by_fp") or {})
@@ -9744,6 +12663,8 @@ def _execute_tool(
                             x for x in va_cur
                             if not (
                                 isinstance(x, dict)
+                                and int(x.get("board_epoch") or 0) == cur_sim_board_ep
+                                and str(x.get("scope_id") or cur_sim_scope_id) == cur_sim_scope_id
                                 and _canonical_assertion_sig(x.get("assertion") if isinstance(x.get("assertion"), dict) else x) == sig_va
                             )
                         ]
@@ -9755,12 +12676,22 @@ def _execute_tool(
                                 if k in r_va
                             },
                             "run_epoch": run_ep_now,
+                            "scope_id": cur_sim_scope_id,
+                            "board_epoch": cur_sim_board_ep,
                         })
                 if va_cur:
                     va_map[elec_fp] = va_cur[-32:]
                     sess["verified_assertions_by_fp"] = va_map
         elif erc_ok and sim_ok:
-            _record_verified_self_start_from_assertions(sess, elec_fp, None, None, sim_res)
+            _record_verified_self_start_from_assertions(
+                sess,
+                elec_fp,
+                None,
+                None,
+                sim_res,
+                scope_id=cur_sim_scope_id,
+                board_epoch=cur_sim_board_ep,
+            )
         if (
             spec_check is not None
             and spec_check.get("status") == "SPEC_PASS"
@@ -9842,11 +12773,25 @@ def _execute_tool(
                 if isinstance(dg_tick, int):
                     existing_dg["first_failure_tick"] = dg_tick
 
+        # P0-G: Compute physical requirement contradiction ONCE before ANY obligation clearing or correction budget consumption!
+        pre_contra_fail: dict[str, Any] | None = None
+        sim_unsupported = isinstance(sim_res, dict) and sim_res.get("code") == "SIM_UNSUPPORTED_CHIP"
+        if erc_ok and sim_ok and not sim_unsupported:
+            _, pre_contra_fail = _commit_requirement_contradictions(
+                sess,
+                norm_netlist,
+                sim_res,
+                cycles=cycles,
+                reset_cycles=reset_cycles,
+                run_diagnostic_probe=True,
+            )
+            failed_keys = list(sess.get("failed_spec_keys") or [])
+
         if spec_check is not None:
             reqs_sim = sess.get("task_requirements") if isinstance(sess.get("task_requirements"), dict) else {}
             display_equiv_allowed_sim = (not reqs_sim) or bool(reqs_sim.get("display_required") or reqs_sim.get("requires_seg7"))
             full_ext_pass = display_equiv_allowed_sim and _has_full_external_display_equiv(spec_check, sim_res, session_obligations)
-            full_out_seq_pass = _has_full_output_seq_equiv(sess, elec_fp, sim_res)
+            full_out_seq_pass = _has_full_output_seq_equiv(sess, elec_fp, sim_res, scope_id=cur_sim_scope_id)
             # Incremental per-assertion obligation clearing: individual PASS assertions immediately retire
             # the specific historical obligations they satisfy (enabling multi-branch verification without deadlocks!).
             passed_dicts: list[dict[str, Any]] = []
@@ -9860,7 +12805,7 @@ def _execute_tool(
                 ):
                     passed_dicts.append(assertions[idx_p])
                     passed_results_by_id[id(assertions[idx_p])] = r_p
-            if passed_dicts and display_gate_fail is None and erc_ok and sim_ok:
+            if passed_dicts and display_gate_fail is None and pre_contra_fail is None and erc_ok and sim_ok:
                 passed_sigs = {_canonical_assertion_sig(a) for a in passed_dicts} | {
                     json.dumps(a, sort_keys=True, ensure_ascii=False) for a in passed_dicts
                 }
@@ -9874,6 +12819,7 @@ def _execute_tool(
 
                 kept_obs: list[dict[str, Any]] = []
                 cleared_sigs_now: set[str] = set()
+                staged_corrections: list[tuple[dict[str, Any], dict[str, Any]]] = []
                 for ob in session_obligations:
                     if _ob_horizon_ok(ob):
                         ok_inc, _, _ = _assertion_covers_obligation(
@@ -9884,6 +12830,7 @@ def _execute_tool(
                             full_output_seq_equiv=full_out_seq_pass,
                             spec_check=spec_check,
                             sim_res=sim_res,
+                            cur_elec_fp=elec_fp,
                         )
                         if ok_inc:
                             _record_period_rewrite_if_any(sess, elec_fp, ob, passed_dicts, full_out_seq_pass=full_out_seq_pass)
@@ -9896,12 +12843,16 @@ def _execute_tool(
                             elec_fp=elec_fp,
                             spec_check=spec_check,
                             passed_results_by_id=passed_results_by_id,
+                            draft=norm_netlist,
+                            sim_res=sim_res,
                         )
                         if corr_cand is not None:
-                            _record_model_assertion_correction(sess, elec_fp, ob, corr_cand)
+                            staged_corrections.append((ob, corr_cand))
                             cleared_sigs_now.add(str(ob.get("sig") or ""))
                             continue
                     kept_obs.append(ob)
+                for _ob_c, _cand_c in staged_corrections:
+                    _record_model_assertion_correction(sess, elec_fp, _ob_c, _cand_c)
                 session_obligations = kept_obs
                 if elec_fp in failed_asserts_map:
                     pending_sigs = {o.get("sig") for o in kept_obs}
@@ -9926,6 +12877,7 @@ def _execute_tool(
                                 full_output_seq_equiv=full_out_seq_pass,
                                 spec_check=spec_check,
                                 sim_res=sim_res,
+                                cur_elec_fp=elec_fp,
                             )
                             if ok_pf_i:
                                 _record_period_rewrite_if_any(sess, elec_fp, pf_ob, passed_dicts, full_out_seq_pass=full_out_seq_pass)
@@ -9956,16 +12908,19 @@ def _execute_tool(
                             full_output_seq_equiv=full_out_seq_pass,
                             spec_check=spec_check,
                             sim_res=sim_res,
+                            cur_elec_fp=elec_fp,
                         )
                         if ok_pf:
                             continue
-                        if _find_valid_model_correction(
+                        if pre_contra_fail is None and _find_valid_model_correction(
                             matched_ob,
                             submitted_dicts,
                             sess=sess,
                             elec_fp=elec_fp,
                             spec_check=spec_check,
                             passed_results_by_id=passed_results_by_id,
+                            draft=norm_netlist,
+                            sim_res=sim_res,
                         ) is not None:
                             continue
                         prior_uncovered = True
@@ -10016,7 +12971,7 @@ def _execute_tool(
                         obligations_override=session_obligations,
                         passed_results_by_id=passed_results_by_id,
                     )
-                    if coverage_fail is None and contract_drift is None and display_gate_fail is None:
+                    if coverage_fail is None and contract_drift is None and display_gate_fail is None and pre_contra_fail is None:
                         for pf_clr in prior_failed:
                             matched_ob_clr = ob_by_sig_now.get(pf_clr)
                             if matched_ob_clr is not None:
@@ -10053,6 +13008,7 @@ def _execute_tool(
                                 full_output_seq_equiv=full_out_seq_pass,
                                 spec_check=spec_check,
                                 sim_res=sim_res,
+                                cur_elec_fp=elec_fp,
                             )
                             if not ok_c:
                                 corr_c = _find_valid_model_correction(
@@ -10062,6 +13018,8 @@ def _execute_tool(
                                     elec_fp=elec_fp,
                                     spec_check=spec_check,
                                     passed_results_by_id=passed_results_by_id,
+                                    draft=norm_netlist,
+                                    sim_res=sim_res,
                                 )
                                 if corr_c is not None:
                                     _record_model_assertion_correction(sess, elec_fp, ob, corr_c)
@@ -10071,10 +13029,24 @@ def _execute_tool(
                                 _record_period_rewrite_if_any(sess, elec_fp, ob, submitted_dicts, full_out_seq_pass=full_out_seq_pass)
                         session_obligations = remaining_obs
             else:
-                if elec_fp not in failed_keys:
-                    failed_keys.append(elec_fp)
+                had_genuine_fail_now = any(
+                    isinstance(r_item, dict) and r_item.get("status") == "FAIL" and not r_item.get("param_error")
+                    for r_item in (spec_check.get("results") or [])
+                )
                 rec_list = list(failed_asserts_map.get(elec_fp) or [])
-                existing_ob_by_sig = {str(o.get("sig") or ""): o for o in session_obligations}
+                if had_genuine_fail_now and elec_fp not in failed_keys:
+                    failed_keys.append(elec_fp)
+                existing_ob_by_sig = {}
+                for _o_ex in session_obligations:
+                    _o_sig_raw = str(_o_ex.get("sig") or "")
+                    if _o_sig_raw:
+                        existing_ob_by_sig[_o_sig_raw] = _o_ex
+                    _o_ast = _o_ex.get("assertion")
+                    if isinstance(_o_ast, dict):
+                        _o_sig_can = _canonical_assertion_sig(_o_ast)
+                        if _o_sig_can:
+                            existing_ob_by_sig[_o_sig_can] = _o_ex
+                ob_create_scope_id = _resolve_requirement_scope(sess, norm_netlist)["scope_id"]
                 cur_sim_obs = sim_res.get("observables") if isinstance(sim_res, dict) else None
                 obs_seq_len = (
                     len(cur_sim_obs.get("display_sequence") or [])
@@ -10118,6 +13090,45 @@ def _execute_tool(
                                 a_type_l == "display_sequence"
                                 and bool(raw_failed_a.get("expected") or raw_failed_a.get("at_ticks") or raw_failed_a.get("counter_spec"))
                             )
+                            def _record_failed_run_inputs_on_ob(ob_target: dict[str, Any]) -> None:
+                                if a_type_l not in ("output_sequence", "output_vector_sequence") or raw_failed_a.get("when_inputs"):
+                                    return
+                                eff_fri = _extract_effective_run_signal_inputs(norm_netlist, sim_res)
+                                if not eff_fri:
+                                    return
+                                # P0-B: Multi-branch exemption requires SAME output port + distinct exact required sequences!
+                                req_seqs_ob = [
+                                    str(x).strip().upper()
+                                    for x in ((sess.get("task_requirements") or {}).get("required_output_sequences") or [])
+                                    if str(x).strip()
+                                ]
+                                exp_ob_u = str(raw_failed_a.get("expected") or "").strip().upper()
+                                out_ob_u = str(raw_failed_a.get("output") or "").strip().upper()
+                                other_branch_passed_here = bool(
+                                    a_type_l == "output_sequence"
+                                    and out_ob_u
+                                    and len(set(req_seqs_ob)) >= 2
+                                    and exp_ob_u in set(req_seqs_ob)
+                                    and any(
+                                        isinstance(pd, dict)
+                                        and str(pd.get("type") or "").lower() == "output_sequence"
+                                        and str(pd.get("output") or "").strip().upper() == out_ob_u
+                                        and str(pd.get("expected") or "").strip().upper() != exp_ob_u
+                                        and str(pd.get("expected") or "").strip().upper() in set(req_seqs_ob)
+                                        for pd in passed_dicts
+                                    )
+                                )
+                                if other_branch_passed_here:
+                                    return
+                                fri_list_t = list(ob_target.get("failed_run_inputs_list") or [])
+                                if isinstance(ob_target.get("failed_run_inputs"), dict) and ob_target["failed_run_inputs"]:
+                                    if ob_target["failed_run_inputs"] not in fri_list_t:
+                                        fri_list_t.append(ob_target["failed_run_inputs"])
+                                if eff_fri not in fri_list_t:
+                                    fri_list_t.append(eff_fri)
+                                ob_target["failed_run_inputs_list"] = fri_list_t
+                                ob_target.setdefault("failed_run_inputs", eff_fri)
+
                             if asig in existing_ob_by_sig:
                                 if asig not in rec_list:
                                     rec_list.append(asig)
@@ -10128,6 +13139,8 @@ def _execute_tool(
                                     existing_ob_by_sig[asig]["failure_kind"] = out_seq_failure_kind
                                 if obs_period_i > 0:
                                     existing_ob_by_sig[asig]["observed_period"] = max(int(existing_ob_by_sig[asig].get("observed_period") or 0), obs_period_i)
+                                # P0-C: Merge effective failing stimulus on repeat failure of the same signature!
+                                _record_failed_run_inputs_on_ob(existing_ob_by_sig[asig])
                             elif is_disp_seq_a:
                                 # Coalesce repeated failing sequence assertions for the same display scope in BOTH
                                 # session_failed_obligations and failed_spec_assertions[elec_fp] (P1-03),
@@ -10194,7 +13207,8 @@ def _execute_tool(
                                     new_ob = {
                                         "sig": asig,
                                         "type": a_type_l,
-                                        "source": _classify_assertion_source(raw_failed_a, sess),
+                                        "subtask_id": ob_create_scope_id,
+                                        "source": _classify_assertion_source(raw_failed_a, sess, norm_netlist, scope_id=ob_create_scope_id),
                                         "assertion": copy.deepcopy(raw_failed_a),
                                         "min_cycles": ob_min_c,
                                         "min_expected_ticks": new_exp_ticks,
@@ -10238,7 +13252,8 @@ def _execute_tool(
                                     new_ob = {
                                         "sig": asig,
                                         "type": a_type_l,
-                                        "source": _classify_assertion_source(raw_failed_a, sess),
+                                        "subtask_id": ob_create_scope_id,
+                                        "source": _classify_assertion_source(raw_failed_a, sess, norm_netlist, scope_id=ob_create_scope_id),
                                         "assertion": copy.deepcopy(raw_failed_a),
                                         "min_cycles": ob_min_c,
                                         "observed_period": obs_period_i,
@@ -10255,7 +13270,8 @@ def _execute_tool(
                                 new_ob = {
                                     "sig": asig,
                                     "type": a_type_l,
-                                    "source": _classify_assertion_source(raw_failed_a, sess),
+                                    "subtask_id": ob_create_scope_id,
+                                    "source": _classify_assertion_source(raw_failed_a, sess, norm_netlist, scope_id=ob_create_scope_id),
                                     "assertion": copy.deepcopy(raw_failed_a),
                                     "min_cycles": ob_min_c,
                                     "observed_period": obs_period_i,
@@ -10268,6 +13284,7 @@ def _execute_tool(
                                     new_ob["orig_checked_rows"] = int(r_item["checked_rows"])
                                 if out_seq_failure_kind:
                                     new_ob["failure_kind"] = out_seq_failure_kind
+                                _record_failed_run_inputs_on_ob(new_ob)
                                 if a_type_l == "display_sequence":
                                     new_req_dec = bool(raw_failed_a.get("decimal_only", False))
                                     new_ob["require_decimal_only"] = new_req_dec
@@ -10275,7 +13292,8 @@ def _execute_tool(
                                     new_ob["disallow_non_decimal"] = bool(new_req_dec and not raw_failed_a.get("allow_non_decimal", False))
                                 session_obligations.append(new_ob)
                                 existing_ob_by_sig[asig] = new_ob
-                failed_asserts_map[elec_fp] = rec_list
+                if rec_list or elec_fp in failed_keys:
+                    failed_asserts_map[elec_fp] = rec_list
         elif (elec_fp in failed_keys or key in failed_keys) and erc_ok and sim_ok:
             # Never let dropping assertions or renaming title on the exact same failing electrical circuit bypass SPEC_FAIL!
             previously_failed_spec = True
@@ -10289,19 +13307,7 @@ def _execute_tool(
         sess["failed_spec_assertions"] = {k: failed_asserts_map[k] for k in sess["failed_spec_keys"] if k in failed_asserts_map}
         sess["session_failed_obligations"] = session_obligations
 
-        sim_unsupported = isinstance(sim_res, dict) and sim_res.get("code") == "SIM_UNSUPPORTED_CHIP"
-        # P0-01 + P0-02 + P0-03: Unified persistent requirement contradiction ledger + short-window physical probe!
-        req_contradiction_fail: dict[str, Any] | None = None
-        if erc_ok and sim_ok and not sim_unsupported:
-            _, req_contradiction_fail = _commit_requirement_contradictions(
-                sess,
-                norm_netlist,
-                sim_res,
-                cycles=cycles,
-                reset_cycles=reset_cycles,
-                run_diagnostic_probe=True,
-            )
-            failed_keys = list(sess.get("failed_spec_keys") or [])
+        req_contradiction_fail: dict[str, Any] | None = pre_contra_fail
 
         has_unresolved_obligations = bool(session_obligations)
         spec_ok = (
@@ -10551,6 +13557,7 @@ def _execute_tool(
         has_diag_anomaly = bool(
             ev_diag_raw.get("causal_findings")
             or ev_diag_raw.get("cross_register_findings")
+            or sim_sem_warns
             or unknown_outputs
             or has_unresolved_obligations
             or coverage_fail is not None
@@ -10601,6 +13608,24 @@ def _execute_tool(
             llm_out["spec_check"] = spec_check
             if not spec_ok:
                 llm_out["ok"] = False
+        if acceptance_config_err is not None:
+            llm_out["acceptance_config_error"] = acceptance_config_err
+            if acceptance_config_err.get("missing_conditions"):
+                llm_out["missing_conditions"] = acceptance_config_err["missing_conditions"]
+            if acceptance_config_err.get("suggested_retry"):
+                llm_out["suggested_retry"] = acceptance_config_err["suggested_retry"]
+            if (
+                not acceptance_config_err.get("has_genuine_circuit_failure")
+                and not has_unresolved_obligations
+                and not previously_failed_spec
+                and coverage_fail is None
+                and display_gate_fail is None
+                and contract_drift is None
+                and req_contradiction_fail is None
+            ):
+                llm_out["ok"] = False
+                llm_out["code"] = "ACCEPTANCE_CONFIG_ERROR"
+                llm_out["error"] = acceptance_config_err["reason"]
         if coverage_fail is not None:
             llm_out["ok"] = False
             llm_out["code"] = "INSUFFICIENT_VERIFICATION_COVERAGE"
@@ -10688,18 +13713,34 @@ def _execute_tool(
             llm_out["best_known_rev"] = bk_rec.get("rev")
         if reg_warn:
             llm_out["regression_warning"] = reg_warn
-        if previously_failed_spec:
+        is_multibranch_partial_pass = bool(
+            previously_failed_spec
+            and weaker_assertion_blocked
+            and req_contradiction_fail is None
+            and isinstance(spec_check, dict)
+            and spec_check.get("status") == "SPEC_PASS"
+            and bool(session_obligations)
+            and all(str(o.get("type") or "").lower() in ("output_sequence", "output_vector_sequence") for o in session_obligations)
+            and any(isinstance(a, dict) and str(a.get("type") or "").lower() in ("output_sequence", "output_vector_sequence") for a in (assertions or []))
+        )
+        if previously_failed_spec and req_contradiction_fail is None:
             blk_obs_pf = _format_blocking_obligations(session_obligations)
             llm_out["ok"] = False
             llm_out["code"] = "SPEC_VALIDATION_FAILED"
             if blk_obs_pf:
                 llm_out["blocking_obligations"] = blk_obs_pf
             blk_suffix = f"（未清偿项: {json.dumps(blk_obs_pf, ensure_ascii=False)}）" if blk_obs_pf else ""
-            llm_out["error"] = (
-                f"不能通过更换更弱断言来清除同一电路此前失败的功能断言{blk_suffix}，请修复电路或逐项重新通过原断言！"
-                if weaker_assertion_blocked
-                else f"当前电路此前独立功能断言未通过 (SPEC_FAIL){blk_suffix}，不能通过省略 assertions 或仅修改标题放行！"
-            )
+            if is_multibranch_partial_pass:
+                llm_out["error"] = (
+                    f"本次分支序列断言已 PASS 并已记入正证；当前仅剩未清偿分支义务{blk_suffix}，"
+                    "请切换控制输入 vectors 仅复验剩余分支断言即可清偿全部义务（切勿在单工况下混交另一分支序列）。"
+                )
+            else:
+                llm_out["error"] = (
+                    f"不能通过更换更弱断言来清除同一电路此前失败的功能断言{blk_suffix}，请修复电路或逐项重新通过原断言！"
+                    if weaker_assertion_blocked
+                    else f"当前电路此前独立功能断言未通过 (SPEC_FAIL){blk_suffix}，不能通过省略 assertions 或仅修改标题放行！"
+                )
         if sim_conflicts:
             llm_out["erc"]["conflicts"] = sim_conflicts
         if sim_conflict_nets:
@@ -10724,9 +13765,15 @@ def _execute_tool(
                 "可直接调用 render_schematic() 出原理图与接线表，并在答复中明确说明「仅完成电气检查，未验证逻辑功能」。"
             )
         elif previously_failed_spec:
-            llm_out["hint"] = (
-                "当前网表尚未修复此前失败的功能断言。请先用 patch_netlist 修复逻辑缺陷，或重新带完整 assertions 通过 simulate_netlist 后再出图。"
-            )
+            if is_multibranch_partial_pass:
+                llm_out["hint"] = (
+                    "无需修改当前已通过本分支的电路：请切换控制输入 vectors（例如另一输入电平）并【仅】提交未清偿的剩余分支序列断言，"
+                    "或把各分支 vectors 拼接成一次较长仿真并为每条断言分别标注 when_inputs（如 {'x':0} 与 {'x':1}）一次验完；全部清偿后即可调用 render_schematic。"
+                )
+            else:
+                llm_out["hint"] = (
+                    "当前网表尚未修复此前失败的功能断言。请先用 patch_netlist 修复逻辑缺陷，或重新带完整 assertions 通过 simulate_netlist 后再出图。"
+                )
         elif coverage_fail is not None:
             llm_out["hint"] = (
                 f"历史失败发生在至少 {coverage_fail['required_min_cycles']} 拍范围内，当前 cycles={coverage_fail['actual_cycles']} 不足以证明已修复。"
@@ -10747,11 +13794,23 @@ def _execute_tool(
                 "此前失败的验收约束被放宽或省略（SPEC_CONTRACT_DRIFT）。若你更换了内部编码架构，请提交覆盖外部真实显示的 display_sequence 断言以证明等价性。"
             )
         elif erc_ok and sim_ok and not spec_ok:
-            llm_out["hint"] = (
-                "仿真已运行，但独立功能验收断言未全部通过（详见 spec_check.first_failure 与 event_diagnostics）！"
-                "可用 get_netlist_state(probe_signals=...) 检查内部波形。"
-                "请根据首个反例核对是电路接线、激励 vectors/reset_cycles 还是断言条件有误，修正后复验；通过 SPEC_PASS 前不能调用 render_schematic。"
+            has_mixed_seq_pass_fail = bool(
+                isinstance(spec_check, dict)
+                and any(isinstance(r_it, dict) and str(r_it.get("type") or "").lower() == "output_sequence" and r_it.get("status") == "PASS" for r_it in (spec_check.get("results") or []))
+                and any(isinstance(r_it, dict) and str(r_it.get("type") or "").lower() == "output_sequence" and r_it.get("status") == "FAIL" for r_it in (spec_check.get("results") or []))
             )
+            if has_mixed_seq_pass_fail:
+                llm_out["hint"] = (
+                    "【多分支提示】本次仿真已有序列断言 PASS，另一条序列 FAIL 很可能是因为当前控制输入 vectors 仅覆盖了其中一个分支！"
+                    "切勿在单一控制输入下同时提交另一工况的序列断言：请改为 (1) 仅切换控制输入 vectors 并只提交剩余未过序列断言；"
+                    "或 (2) 把两段 vectors 拼接成一次仿真并为每条断言分别标注 when_inputs（如 {'x':0} 与 {'x':1}）一次验完。"
+                )
+            else:
+                llm_out["hint"] = (
+                    "仿真已运行，但独立功能验收断言未全部通过（详见 spec_check.first_failure 与 event_diagnostics）！"
+                    "可用 get_netlist_state(probe_signals=...) 检查内部波形。"
+                    "请根据首个反例核对是电路接线、激励 vectors/reset_cycles 还是断言条件有误，修正后复验；通过 SPEC_PASS 前不能调用 render_schematic。"
+                )
         elif erc_ok and sim_ok and spec_check is not None:
             llm_out["hint"] = "ERC、仿真与独立功能断言 (SPEC_PASS) 均已通过！可直接调用 render_schematic（无需重复传入 netlist）生成原理图与面包板接线表。"
         elif erc_ok and sim_ok:
@@ -10760,6 +13819,10 @@ def _execute_tool(
             llm_out["hint"] = "草稿仍有大量未接线悬空引脚，尚未进入仿真。请先用 patch_netlist 补齐连线至 ERC PASS 后再调用 simulate_netlist。"
         elif not erc_ok:
             llm_out["hint"] = "ERC 检出电气冲突（详见 erc.conflicts），请用 patch_netlist 的 disconnect/connect 局部修复后再复验，无需重置草稿。"
+        if acceptance_config_err is not None and not spec_ok:
+            llm_out["hint"] = f"【多分支提示】{acceptance_config_err['reason']} " + llm_out.get("hint", "")
+        if sim_sem_warns:
+            llm_out["hint"] = f"【静态语义告警】{'；'.join(sim_sem_warns[:3])}。" + llm_out.get("hint", "")
         if not spec_ok and llm_out.get("vector_layout_warning"):
             llm_out["hint"] = llm_out["vector_layout_warning"]["message"] + llm_out.get("hint", "")
         stim_cov_warn = _build_stimulus_coverage_warning(sim_res, spec_check, assertions, cycles) if (not spec_ok and erc_ok and sim_ok) else None
@@ -10979,8 +14042,8 @@ def _execute_tool(
                 {"ok": False, "draft_status": "spec_fail", "spec_status": "SPEC_FAIL", "summary": "已拦截出图：目标输出序列尚未通过断言验收", "progress": False},
             )
         if ((sess.get("task_requirements") or {}).get("requires_self_start")
-                and (sess.get("verified_self_start") or {}).get(elec_fp) is not True):
-            ss_cur_entry = (sess.get("verified_self_start") or {}).get(elec_fp)
+                and _get_scoped_self_start(sess.get("verified_self_start"), sess, elec_fp) is not True):
+            ss_cur_entry = _get_scoped_self_start(sess.get("verified_self_start"), sess, elec_fp)
             last_ss_obj = (
                 (sess.get("last_sim") or {}).get("self_start")
                 if isinstance(sess.get("last_sim"), dict) and key == sess.get("netlist_key")
@@ -11143,6 +14206,16 @@ def _execute_tool(
                 else "出图未通过（ERC、仿真或接线表导出存在错误），未覆写已保存草稿与成品。"
             ),
         }
+        if bundle["ok"]:
+            ren_gate = _evaluate_delivery_gate(sess, bundle["netlist"], bundle["sim"], mode="archive")
+            llm_res["requirements_verified"] = bool(ren_gate["requirements_verified"])
+            if ren_gate["unverified_mandatory"]:
+                unv_lbls = [str(it.get("label") or it.get("id")) for it in ren_gate["unverified_mandatory"]]
+                llm_res["unverified_requirements"] = ren_gate["unverified_mandatory"]
+                llm_res["delivery_note"] = (
+                    f"预览图已生成，但以下必需需求尚未完成正向核验（不能正式归档或宣称完成）：{'、'.join(unv_lbls)}。"
+                    + _build_unverified_fix_hint(ren_gate["unverified_mandatory"], board_is_empty=False)
+                )
         summary = f"原理图已出图 ({'ERC PASS' if erc_ok else 'ERC FAIL'}) · BOM {llm_res['bom_count']} 类器件"
         if cached_sim is not None:
             summary += " · 复用已验证仿真"
@@ -12829,8 +15902,8 @@ def _canonical_tool_replay_key(
                     "disp_ov": sess.get("display_gate_overrides") or {},
                     "obs": sess.get("session_failed_obligations") or [],
                     "reqs": sess.get("task_requirements") or {},
-                    "ver_seqs": sorted(str(x) for x in ((sess.get("verified_output_sequences") or {}).get(eff_efp_rk) or [])),
-                    "ver_ss": (sess.get("verified_self_start") or {}).get(eff_efp_rk),
+                    "ver_seqs": sorted(str(x) for x in _get_scoped_pos_list(sess.get("verified_output_sequences"), sess, eff_efp_rk)),
+                    "ver_ss": _get_scoped_self_start(sess.get("verified_self_start"), sess, eff_efp_rk),
                     "corrs": len(sess.get("consumed_correction_keys") or sess.get("model_assertion_corrections") or []),
                     "cv_mm": eff_efp_rk in (sess.get("cross_verify_mismatches") or {}),
                 },
@@ -15322,6 +18395,11 @@ def _run_agent_worker(
     empty_think_recovery_nudges = 0
     empty_think_deep_borrows = 0
     pending_empty_deep_borrow = False
+    empty_deep_window_left = 0
+    empty_deep_window_step = 0
+    empty_deep_window_extended = False
+    initial_design_high_rounds = 0
+    initial_design_high_done = False
     recent_tool_rounds: list[dict[str, Any]] = []
     turn_degraded = False
     round_health = {}
@@ -15456,10 +18534,7 @@ def _run_agent_worker(
             user_msg_entry: dict[str, Any] = {"role": "user", "content": user_message, "turn_id": turn_id}
             if turn_attachments:
                 user_msg_entry["attachments"] = turn_attachments
-            if not str(sess.get("initial_user_request") or "").strip():
-                sess["initial_user_request"] = user_message[:1500]
-            _sync_task_checklist(sess, user_message)
-            # Classify user turn intent: pure continue vs substantive correction vs pure Q&A
+            # P1-A: Classify user turn intent BEFORE syncing task_requirements so pure QA/analysis turns never pollute requirements!
             u_stripped = re.sub(r"\s+", " ", str(user_message or "").strip())
             is_pure_continue_msg = bool(
                 re.fullmatch(r"(?:继续|接着|接着做|接着来|往下做|继续做|continue|go on|keep going)[。！!.?？]*", u_stripped, re.IGNORECASE)
@@ -15477,6 +18552,12 @@ def _run_agent_worker(
                 )
                 and not re.search(r"(?:并(?:搭建|仿真|出图)|完成后(?:搭建|仿真|出图)|然后(?:搭建|仿真|出图))", u_stripped)
             )
+            if not is_qa_only_msg and not is_analysis_or_derivation_only and not str(sess.get("initial_user_request") or "").strip():
+                sess["initial_user_request"] = user_message[:1500]
+            if is_qa_only_msg or is_analysis_or_derivation_only:
+                _sync_task_checklist(sess, "")
+            else:
+                _sync_task_checklist(sess, user_message)
             if is_qa_only_msg or is_analysis_or_derivation_only:
                 turn_intent = "ANALYZE_ONLY"
             elif (
@@ -15588,10 +18669,13 @@ def _run_agent_worker(
         tool_cycle_streak = empty_nudge_cooldown = 0
 
         def _reset_actionable_empty_streak(tel_obj: dict[str, Any] | None = None) -> None:
-            nonlocal actionable_empty_think_streak, pending_empty_deep_borrow
-            if actionable_empty_think_streak or pending_empty_deep_borrow:
+            nonlocal actionable_empty_think_streak, pending_empty_deep_borrow, empty_deep_window_left, empty_deep_window_step, empty_deep_window_extended
+            if actionable_empty_think_streak or pending_empty_deep_borrow or empty_deep_window_left:
                 actionable_empty_think_streak = 0
                 pending_empty_deep_borrow = False
+                empty_deep_window_left = 0
+                empty_deep_window_step = 0
+                empty_deep_window_extended = False
                 if isinstance(tel_obj, dict):
                     tel_obj["actionable_empty_think_streak"] = 0
                     tel_obj["empty_think_recovery_nudges"] = empty_think_recovery_nudges
@@ -15632,15 +18716,19 @@ def _run_agent_worker(
             nonlocal empty_reasoning_streak, total_degraded_rounds, degraded_no_progress_streak
             nonlocal degraded_write_rounds, degraded_recovery_attempts, recovery_high_effort_used
             nonlocal health_state, recovery_attempted, last_healthy_round, last_recovery_result
-            nonlocal replay_recovery_active, degraded_recovery_active, is_qa_only_msg
+            nonlocal replay_recovery_active, degraded_recovery_active, is_qa_only_msg, is_circuit_build_task
             nonlocal sampling_recovery_reason, sampling_recovery_rounds_left, sampling_clean_streak
             nonlocal actionable_empty_think_streak, empty_think_recovery_nudges, empty_think_deep_borrows, pending_empty_deep_borrow
+            nonlocal empty_deep_window_left, empty_deep_window_step, empty_deep_window_extended, initial_design_high_rounds, initial_design_high_done, had_draft_at_turn_start
             applied_n = 0
             while (item := _claim_steer(run)) is not None:
                 recent_tool_rounds.clear()
                 tool_cycle_streak = empty_nudge_cooldown = pre_draft_dup_read_streak = pre_draft_readonly_streak = 0
                 actionable_empty_think_streak = 0
                 pending_empty_deep_borrow = False
+                empty_deep_window_left = 0
+                empty_deep_window_step = 0
+                empty_deep_window_extended = False
                 latest_issue = ""
                 if transient_nudge_kind in ("tool_cycle", "empty_stalled", "pre_draft_phase", "pre_draft_readonly_phase"):
                     transient_nudge = transient_nudge_kind = ""
@@ -15694,6 +18782,14 @@ def _run_agent_worker(
                         empty_think_recovery_nudges = ah_new["empty_think_recovery_nudges"]
                         empty_think_deep_borrows = ah_new["empty_think_deep_borrows"]
                         pending_empty_deep_borrow = False
+                        empty_deep_window_left = 0
+                        empty_deep_window_step = 0
+                        empty_deep_window_extended = False
+                        initial_design_high_rounds = 0
+                        initial_design_high_done = False
+                        had_draft_at_turn_start = False
+                        sess["initial_design_high_rounds"] = 0
+                        sess["initial_design_high_board_epoch"] = max(0, _safe_int(sess.get("board_epoch"), 0))
                         readonly_replay_ledger.clear()
                         failed_readonly_ledger.clear()
                         seen_readonly_calls.clear()
@@ -15706,7 +18802,33 @@ def _run_agent_worker(
                         # Substantive steer correction relaxes consecutive no-progress while keeping total history
                         degraded_no_progress_streak = 0
                         degraded_recovery_active = True
-                    is_qa_only_msg = False
+                    # P1-B: Full intent re-classification on steer (supports BUILD -> QA/ANALYZE_ONLY cancellation!)
+                    st_pure_cont = bool(
+                        re.fullmatch(r"(?:继续|接着|接着做|接着来|往下做|继续做|continue|go on|keep going)[。！!.?？]*", st_msg, re.IGNORECASE)
+                    )
+                    st_qa_only = bool(
+                        not st_pure_cont
+                        and re.search(r"(?:解释|说明一下|什么意思|为什么|查询芯片|查一下|引脚是|功能是|区别是什么|原理是什么|有几个|只解释|只说明)", st_msg)
+                        and not re.search(r"(?:并(?:设计|搭建|修改|修复|接线|连线|仿真|出图)|然后(?:设计|搭建|修改|修复|接线|连线|仿真|出图))", st_msg)
+                    )
+                    st_analyze_only = bool(
+                        re.search(
+                            r"(?:停止设计|取消设计|不用搭|不要搭|别搭|仅分析|只分析|只需分析|先分析|仅推导|只推导|先推导|暂时不做电路|先不搭|纯理论|原理讲解|只解释)",
+                            st_msg,
+                        )
+                        and not re.search(r"(?:并(?:搭建|仿真|出图)|完成后(?:搭建|仿真|出图)|然后(?:搭建|仿真|出图))", st_msg)
+                    )
+                    if st_qa_only or st_analyze_only:
+                        is_qa_only_msg = True
+                        is_circuit_build_task = False
+                    elif not st_pure_cont:
+                        is_qa_only_msg = False
+                        is_circuit_build_task = bool(
+                            bool((sess.get("task_requirements") or {}).get("extracted_requirements"))
+                            or bool(re.search(r"(?:设计|搭建|实现|构建|网表|仿真|出图|分频|计数|流水灯|彩灯|发生器|计时器|触发器|实验)", st_msg))
+                        )
+                    else:
+                        is_qa_only_msg = False
                     new_ov_now = dict(sess.get("inventory_overrides") or {})
                     u_entry: dict[str, Any] = {
                         "role": "user",
@@ -16371,17 +19493,44 @@ def _run_agent_worker(
             if transient_nudge:
                 llm_messages.append({"role": "user", "content": transient_nudge})
             borrow_deep_this_round = False
+            initial_design_high_this_round = False
             if reasoning_effort == "auto":
                 has_draft_now = bool(
                     isinstance(sess.get("draft_netlist"), dict)
                     and (sess["draft_netlist"].get("components") or [])
                 )
-                if pending_empty_deep_borrow and empty_think_deep_borrows < 2:
-                    borrow_deep_this_round = True
-                    pending_empty_deep_borrow = False
-                    empty_think_deep_borrows += 1
+                cur_rev_auto = int(sess.get("netlist_rev") or 0)
+                cur_bep_auto = max(0, _safe_int(sess.get("board_epoch"), 0))
+                if sess.get("initial_design_high_board_epoch") != cur_bep_auto:
+                    sess["initial_design_high_board_epoch"] = cur_bep_auto
+                    sess["initial_design_high_rounds"] = 0
+                    initial_design_high_rounds = 0
+                    initial_design_high_done = False
                 else:
-                    pending_empty_deep_borrow = False
+                    initial_design_high_rounds = max(initial_design_high_rounds, int(sess.get("initial_design_high_rounds") or 0))
+                if has_draft_now or cur_rev_auto > 0 or had_draft_at_turn_start:
+                    initial_design_high_done = True
+                if pending_empty_deep_borrow and empty_think_deep_borrows < 6 and empty_deep_window_left <= 0:
+                    empty_deep_window_left = 2
+                    empty_deep_window_step = 0
+                    empty_deep_window_extended = False
+                pending_empty_deep_borrow = False
+                if empty_deep_window_left > 0 and empty_think_deep_borrows < 6:
+                    borrow_deep_this_round = True
+                    empty_deep_window_left -= 1
+                    empty_deep_window_step += 1
+                    empty_think_deep_borrows += 1
+                elif (
+                    not has_draft_now
+                    and cur_rev_auto == 0
+                    and not initial_design_high_done
+                    and is_circuit_build_task
+                    and not is_qa_only_msg
+                    and initial_design_high_rounds < 2
+                ):
+                    initial_design_high_this_round = True
+                    initial_design_high_rounds += 1
+                    sess["initial_design_high_rounds"] = initial_design_high_rounds
                 round_stage, round_budget = _select_auto_effort(
                     round_idx,
                     prev_round_state,
@@ -16400,7 +19549,13 @@ def _run_agent_worker(
                     pre_draft_plan_rounds += 1
                 elif has_draft_now:
                     pre_draft_plan_rounds = 0
-                api_effort = "low"
+                # R29: Bounded api_effort="high" (2048 cap) for initial board design decision (<=2 rounds until draft exists)
+                # and 2-round recovery wake-up window (extendable +1 if step 1 only inspected state, max 3, board cap 6).
+                if borrow_deep_this_round or initial_design_high_this_round:
+                    api_effort = "high"
+                    round_budget = 2048
+                else:
+                    api_effort = "low"
             else:
                 round_stage = reasoning_effort
                 round_budget = REASONING_BUDGET_MAP.get(reasoning_effort)
@@ -16413,7 +19568,7 @@ def _run_agent_worker(
             prefix_fp = hashlib.sha256(
                 json.dumps(san_llm_msgs[:-1], sort_keys=True, ensure_ascii=False).encode("utf-8")
             ).hexdigest()[:12]
-            cross_round_recovery_sampling = bool(replay_recovery_active or degraded_recovery_active)
+            cross_round_recovery_sampling = bool(replay_recovery_active or degraded_recovery_active or borrow_deep_this_round)
             request_fp = hashlib.sha256(
                 json.dumps(
                     {
@@ -16464,6 +19619,7 @@ def _run_agent_worker(
                 "reasoning_budget_tokens": round_budget,
                 "nudge_kind": active_nudge_kind,
                 "empty_think_deep_borrow": borrow_deep_this_round,
+                "initial_design_high": initial_design_high_this_round,
                 "actionable_empty_think_streak": actionable_empty_think_streak,
                 "empty_think_recovery_nudges": empty_think_recovery_nudges,
                 "empty_think_deep_borrows": empty_think_deep_borrows,
@@ -17374,9 +20530,16 @@ def _run_agent_worker(
                     s for s in subtasks_chk
                     if not s.get("optional") and s.get("status") != "completed"
                 ]
-                # P0-A: Multi-subtask completeness check is INDEPENDENT of cur_rev_chk!
-                # Even if the active board is rendered, if >= 2 required subtasks remain pending (or 1 remains pending
-                # with cur_rev_chk == 0), block premature completion!
+                final_gate_chk = _evaluate_delivery_gate(sess, mode="final")
+                has_unverified_delivery = bool(
+                    (final_gate_chk.get("block_code") == "REQUIREMENT_UNVERIFIED")
+                    and (
+                        draft_touched_this_turn
+                        or bool(final_gate_chk.get("incomplete_legacy_subtasks"))
+                        or (had_draft_at_turn_start and not is_qa_only_msg)
+                    )
+                )
+                # P0-A + R27: Multi-subtask completeness + unified final delivery gate (blocks unverified last board & legacy gaps!)
                 has_unfinished_multi_subtasks = bool(
                     len(subtasks_chk) >= 2
                     and (
@@ -17389,6 +20552,7 @@ def _run_agent_worker(
                     and not asks_user
                     and (
                         has_unfinished_multi_subtasks
+                        or has_unverified_delivery
                         or (
                             not (cur_rev_chk == 0 and bool(sess.get("completed_boards")) and not pending_req_subtasks)
                             and (
@@ -17420,6 +20584,7 @@ def _run_agent_worker(
                         pending_sub_str = "、".join(
                             f"子题{s.get('index')}（{s.get('title', '')}）" for s in pending_req_subtasks[:4]
                         )
+                        unv_reason_str = "；".join(final_gate_chk.get("block_reasons") or [])
                         emit_sse(
                             "notice",
                             {
@@ -17428,9 +20593,13 @@ def _run_agent_worker(
                                     f"检测到尚有 {len(pending_req_subtasks)} 道独立子题未完成（{pending_sub_str}），已阻止提前结束并提醒继续搭建..."
                                     if has_unfinished_multi_subtasks
                                     else (
-                                        f"检测到草稿 rev {cur_rev_chk} 功能验收未通过 (SPEC_FAIL)，已阻止直接交卷并提醒修复..."
-                                        if cur_tier_chk == "SPEC_FAIL"
-                                        else f"检测到草稿 rev {cur_rev_chk} 尚未完成仿真验收与出图，自动提醒继续完成交付..."
+                                        f"检测到必需需求尚未通过核验（{unv_reason_str}），已阻止提前交卷并提醒补齐验证..."
+                                        if has_unverified_delivery
+                                        else (
+                                            f"检测到草稿 rev {cur_rev_chk} 功能验收未通过 (SPEC_FAIL)，已阻止直接交卷并提醒修复..."
+                                            if cur_tier_chk == "SPEC_FAIL"
+                                            else f"检测到草稿 rev {cur_rev_chk} 尚未完成仿真验收与出图，自动提醒继续完成交付..."
+                                        )
                                     )
                                 ),
                             },
@@ -17441,13 +20610,18 @@ def _run_agent_worker(
                             "请不要提前结束！若当前工作板已完成出图请先调用 archive_subboard 归档拆板释放物理库存，再继续搭建并验收剩余独立子题。"
                             if has_unfinished_multi_subtasks
                             else (
-                                f"注意：当前草稿 (rev {cur_rev_chk}) 处于 SPEC_FAIL 状态（存在未通过功能断言、验收漂移或外部显示异常），严禁宣称验证通过！"
-                                "请先用 patch_netlist 修复根因并带完整断言通过 simulate_netlist，再调用 render_schematic；若受库存或器件限制无法实现，请直接向用户说明。"
-                                if cur_tier_chk == "SPEC_FAIL"
+                                f"注意：当前任务尚有未完成正向核验的必需需求（REQUIREMENT_UNVERIFIED：{unv_reason_str}），严禁宣称已完成！"
+                                + _build_unverified_fix_hint(final_gate_chk.get("unverified_mandatory") or [], board_is_empty=(cur_rev_chk == 0))
+                                if has_unverified_delivery
                                 else (
-                                    f"注意：当前草稿 (rev {cur_rev_chk}) 尚未完成仿真通过与 render_schematic 出图（当前已出图版本: {rend_rev_chk}）。"
-                                    "请不要提前口头结束，继续调用 patch_netlist / simulate_netlist / render_schematic 完成验证并生成原理图和接线表；"
-                                    "若确实遇到无法绕过的硬件库存限制或需用户决策，请直接向用户明确提问。"
+                                    f"注意：当前草稿 (rev {cur_rev_chk}) 处于 SPEC_FAIL 状态（存在未通过功能断言、验收漂移或外部显示异常），严禁宣称验证通过！"
+                                    "请先用 patch_netlist 修复根因并带完整断言通过 simulate_netlist，再调用 render_schematic；若受库存或器件限制无法实现，请直接向用户说明。"
+                                    if cur_tier_chk == "SPEC_FAIL"
+                                    else (
+                                        f"注意：当前草稿 (rev {cur_rev_chk}) 尚未完成仿真通过与 render_schematic 出图（当前已出图版本: {rend_rev_chk}）。"
+                                        "请不要提前口头结束，继续调用 patch_netlist / simulate_netlist / render_schematic 完成验证并生成原理图和接线表；"
+                                        "若确实遇到无法绕过的硬件库存限制或需用户决策，请直接向用户明确提问。"
+                                    )
                                 )
                             )
                         )
@@ -17592,13 +20766,26 @@ def _run_agent_worker(
                 completed_naturally = True
                 final_status = "completed"
                 stop_reason = "length_truncated" if hit_length_cap else "completed"
+                final_gate_done = _evaluate_delivery_gate(sess, mode="final")
                 delivery_status = (
                     "partial"
                     if hit_length_cap
                     else (
                         "needs_user"
                         if (asks_user or inventory_blocked_this_turn)
-                        else ("complete" if (cur_rev_chk > 0 and rend_rev_chk == cur_rev_chk) else "qa")
+                        else (
+                            "qa"
+                            if (is_qa_only_msg and not draft_touched_this_turn)
+                            else (
+                                "complete"
+                                if final_gate_done["delivery_complete"]
+                                else (
+                                    "incomplete"
+                                    if (cur_rev_chk > 0 and (draft_touched_this_turn or had_draft_at_turn_start))
+                                    else "qa"
+                                )
+                            )
+                        )
                     )
                 )
                 break
@@ -17678,6 +20865,10 @@ def _run_agent_worker(
             round_mutation_committed = False
             round_new_evidence = False
             round_had_repeated_call = False
+            round_had_tool_fail = False
+            round_had_sim_fail = False
+            round_had_non_sim_fail = False
+            round_archived_ok = False
             round_duplicate_kind = ""
             round_duplicate_kinds: list[str] = []
             round_replay_hits_max = 0
@@ -18191,6 +21382,21 @@ def _run_agent_worker(
                     if isinstance(sess.get("draft_netlist"), dict)
                     else ""
                 )
+                if isinstance(llm_res, dict) and not llm_res.get("ok", True):
+                    round_had_tool_fail = True
+                    if tc_name in ("simulate_netlist", "simulate_subcircuit"):
+                        round_had_sim_fail = True
+                    else:
+                        round_had_non_sim_fail = True
+                elif (
+                    tc_name in ("simulate_netlist", "simulate_subcircuit")
+                    and isinstance(llm_res, dict)
+                    and isinstance(llm_res.get("spec_check"), dict)
+                    and llm_res["spec_check"].get("status") == "SPEC_FAIL"
+                ):
+                    round_had_sim_fail = True
+                if tc_name == "archive_subboard" and isinstance(llm_res, dict) and bool(llm_res.get("ok")):
+                    round_archived_ok = True
                 if tc_mutated_draft or llm_res.get("validation_status") == "SPEC_PASS":
                     latest_issue = ""
                 failure = (llm_res.get("spec_check") or {}).get("first_failure") or llm_res.get("first_failure")
@@ -18751,24 +21957,112 @@ def _run_agent_worker(
                     emit_sse("notice", {"level": "warn", "message": f"{stopped_reason}，已安全暂停。"})
                     break
 
-            # R24.2 Lightweight Empty-Thinking Factual Recovery (non-overlapping with existing nudges;
-            # P1-02: ONLY strictly consecutive unproductive EMPTY write/sim rounds in auto increment & trigger;
-            # ANY readonly/lookup/productive/new-evidence/non-EMPTY/manual round resets the streak cleanly!)
-            round_had_write_or_sim = any(
-                (tc.get("name") in ("patch_netlist", "import_structural_verilog", "synthesize_comb", "build_seq_module", "simulate_netlist", "simulate_subcircuit", "render_schematic", "archive_subboard"))
+            # R29 Empty-Thinking Wake-Up Recovery (P0-1 + P0-5):
+            # - Decouple replay 'readonly' classification from failed simulations: simulate_netlist/simulate_subcircuit
+            #   failures MUST count as actionable EMPTY rounds rather than wiping the streak as 'fresh readonly'.
+            # - Pure fresh non-sim lookups (lookup_chip/get_netlist_state/verify_logic) FREEZE the streak instead of
+            #   wiping prior consecutive failures; HEALTHY thinking, verified milestones, archive_subboard, or clean
+            #   no-tool turns reset streak & close active recovery windows.
+            round_had_sim = any(
+                (tc.get("name") in ("simulate_netlist", "simulate_subcircuit"))
                 for tc in tool_calls
                 if isinstance(tc, dict)
             )
+            round_had_non_sim_write = any(
+                (tc.get("name") in ("patch_netlist", "import_structural_verilog", "synthesize_comb", "build_seq_module", "render_schematic", "archive_subboard"))
+                for tc in tool_calls
+                if isinstance(tc, dict)
+            )
+            round_had_write_or_sim = bool(round_had_sim or round_had_non_sim_write)
+            round_hit_verified_milestone = bool(
+                not latest_issue
+                and not round_had_repeated_call
+                and not round_all_calls_replayed
+                and any(
+                    tc.get("name") in ("simulate_netlist", "render_schematic")
+                    for tc in tool_calls
+                    if isinstance(tc, dict)
+                )
+                and int(sess.get("netlist_rev") or 0) > 0
+                and sess.get("spec_validated_rev") == sess.get("netlist_rev")
+                and not (sess.get("session_failed_obligations") or [])
+            )
+            if round_archived_ok:
+                empty_think_deep_borrows = 0
+                empty_deep_window_left = 0
+                empty_deep_window_step = 0
+                empty_deep_window_extended = False
+                initial_design_high_rounds = 0
+                initial_design_high_done = False
+                had_draft_at_turn_start = False
+                sess["initial_design_high_rounds"] = 0
+                sess["initial_design_high_board_epoch"] = max(0, _safe_int(sess.get("board_epoch"), 0))
+            round_is_pure_fresh_lookup = bool(
+                round_all_calls_readonly
+                and not round_had_sim
+                and not round_had_repeated_call
+                and not round_all_calls_replayed
+                and not round_had_non_sim_fail
+            )
+            round_is_healthy_unasserted_sim = bool(
+                round_had_sim
+                and not round_had_sim_fail
+                and not round_had_non_sim_fail
+                and not round_had_repeated_call
+                and not round_all_calls_replayed
+                and not round_hit_verified_milestone
+                and not round_had_non_sim_write
+            )
+            if initial_design_high_this_round:
+                has_draft_after_round = bool(
+                    isinstance(sess.get("draft_netlist"), dict)
+                    and (sess["draft_netlist"].get("components") or [])
+                )
+                if has_draft_after_round or not round_is_pure_fresh_lookup:
+                    initial_design_high_done = True
+            if borrow_deep_this_round:
+                if round_hit_verified_milestone or round_archived_ok or not tool_calls:
+                    empty_deep_window_left = 0
+                elif (
+                    empty_deep_window_step == 1
+                    and not empty_deep_window_extended
+                    and round_is_pure_fresh_lookup
+                ):
+                    # Step 1 only inspected state/chips: keep 2 more rounds to actually patch + re-verify (max 3 total).
+                    empty_deep_window_left = min(2, empty_deep_window_left + 1)
+                    empty_deep_window_extended = True
+            is_blind_empty_thrash = bool(
+                round_had_non_sim_write
+                and empty_reasoning_streak >= 3
+                and not round_hit_verified_milestone
+                and (round_had_non_sim_fail or not immediate_improved)
+            )
+            round_had_failed_sim = bool(round_had_sim and round_had_sim_fail)
             is_actionable_empty_round = bool(
                 round_reasoning_health == "EMPTY"
                 and reasoning_effort == "auto"
-                and round_had_write_or_sim
-                and not round_all_calls_readonly
-                and not round_made_eng_progress
-                and not round_new_evidence
+                and bool(tool_calls)
+                and not round_hit_verified_milestone
+                and not round_archived_ok
+                and (
+                    round_had_repeated_call
+                    or round_all_calls_replayed
+                    or round_had_failed_sim
+                    or (
+                        round_had_non_sim_write
+                        and (not round_made_eng_progress or round_had_non_sim_fail or is_blind_empty_thrash)
+                    )
+                )
             )
             if is_actionable_empty_round:
                 actionable_empty_think_streak += 1
+            elif (
+                round_reasoning_health == "EMPTY"
+                and (round_is_pure_fresh_lookup or round_is_healthy_unasserted_sim)
+                and reasoning_effort == "auto"
+            ):
+                # Freeze streak on fresh non-sim readonly lookup or healthy unasserted SIM_COMPLETED (P1-5).
+                pass
             else:
                 actionable_empty_think_streak = 0
                 pending_empty_deep_borrow = False
@@ -18781,8 +22075,8 @@ def _run_agent_worker(
                     unres_brief = "、".join(_assertion_expected_summary(o.get("assertion") or o) for o in unres_list[:3])
                     unres_txt = f"；未通过项({len(unres_list)}): {unres_brief}"
                 return (
-                    f"事实纠偏（当前 rev {cur_rev_n}{unres_txt}）：连续空思考写/仿真未产生有效推进。"
-                    f"{issue_hint}请核对首错信号并执行下一项能直接改变当前状态的可验证修复。"
+                    f"事实纠偏（当前 rev {cur_rev_n}{unres_txt}）：连续空思考操作未产生验证推进。"
+                    f"{issue_hint}请先完整分析电路原理、引脚连接与激励断言，再执行一项能实质解决首错的步骤，切勿盲目重复。"
                 )
 
             if is_actionable_empty_round:
@@ -18794,12 +22088,13 @@ def _run_agent_worker(
                     transient_nudge = _build_factual_empty_nudge()
                     transient_nudge_kind = "empty_stalled"
                     empty_think_recovery_nudges += 1
-                    empty_nudge_cooldown = 4
+                    empty_nudge_cooldown = 3
 
                 if (
-                    actionable_empty_think_streak >= 4
-                    and (actionable_empty_think_streak % 4 == 0)
-                    and empty_think_deep_borrows < 2
+                    actionable_empty_think_streak >= 3
+                    and ((actionable_empty_think_streak - 3) % 3 == 0)
+                    and empty_think_deep_borrows < 6
+                    and empty_deep_window_left <= 0
                     and not pending_empty_deep_borrow
                 ):
                     pending_empty_deep_borrow = True

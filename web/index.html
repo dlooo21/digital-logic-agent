@@ -41,6 +41,27 @@
       --err: #e8706a;
       --err-soft: rgba(232, 112, 106, 0.14);
 
+      /* System Auto-Verification Fact Card (distinct engineering ledger palette) */
+      --fact-bg: #0c141a;
+      --fact-head-bg: #111f29;
+      --fact-border: #223847;
+      --fact-divider: rgba(124, 196, 228, 0.12);
+      --fact-key: #7cc4e4;
+      --fact-val: #cfdce6;
+      --fact-accent: #4fb3e8;
+      --fact-pass-bg: #0b1614;
+      --fact-pass-head: #10241e;
+      --fact-pass-border: #1e4a3b;
+      --fact-pass-key: #6bd4a6;
+      --fact-warn-bg: #16130b;
+      --fact-warn-head: #241d10;
+      --fact-warn-border: #4d3b19;
+      --fact-warn-key: #e6b85c;
+      --fact-fail-bg: #170e0e;
+      --fact-fail-head: #261414;
+      --fact-fail-border: #522424;
+      --fact-fail-key: #f08e88;
+
       --grid-dot: rgba(148, 163, 184, 0.14);
       --shadow: 0 1px 2px rgba(0, 0, 0, 0.4);
       --shadow-lg: 0 24px 60px rgba(0, 0, 0, 0.55);
@@ -82,6 +103,27 @@
       --warn-soft: rgba(150, 105, 15, 0.1);
       --err: #c23a31;
       --err-soft: rgba(194, 58, 49, 0.09);
+
+      /* System Auto-Verification Fact Card (light engineering ledger palette) */
+      --fact-bg: #f1f7fb;
+      --fact-head-bg: #e3eff7;
+      --fact-border: #b8d2e2;
+      --fact-divider: rgba(14, 90, 120, 0.12);
+      --fact-key: #0e5a78;
+      --fact-val: #1d3240;
+      --fact-accent: #0284c7;
+      --fact-pass-bg: #f0f9f5;
+      --fact-pass-head: #e1f4eb;
+      --fact-pass-border: #a8d9c4;
+      --fact-pass-key: #0f6b4b;
+      --fact-warn-bg: #fcf8ee;
+      --fact-warn-head: #f7eed6;
+      --fact-warn-border: #e0c483;
+      --fact-warn-key: #8a5a09;
+      --fact-fail-bg: #fdf2f2;
+      --fact-fail-head: #fae2e2;
+      --fact-fail-border: #e3b0ad;
+      --fact-fail-key: #a82e26;
 
       --grid-dot: rgba(100, 116, 139, 0.2);
       --shadow: 0 1px 2px rgba(15, 23, 42, 0.06);
@@ -1592,6 +1634,163 @@
     }
     .md-body th { background: var(--bg-card); font-weight: 600; color: var(--text-muted); }
 
+    /* System Auto-Verification Fact Card (clearly separated from LLM prose) */
+    .fact-card {
+      margin: 14px 0 4px;
+      border-radius: var(--radius);
+      border: 1px solid var(--fact-border);
+      border-left: 3px solid var(--fact-accent);
+      background: var(--fact-bg);
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      line-height: 1.62;
+      color: var(--fact-val);
+      overflow: hidden;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .fact-card.is-pass {
+      background: var(--fact-pass-bg);
+      border-color: var(--fact-pass-border);
+      border-left-color: var(--ok);
+    }
+
+    .fact-card.is-warn {
+      background: var(--fact-warn-bg);
+      border-color: var(--fact-warn-border);
+      border-left-color: var(--warn);
+    }
+
+    .fact-card.is-fail {
+      background: var(--fact-fail-bg);
+      border-color: var(--fact-fail-border);
+      border-left-color: var(--err);
+    }
+
+    .fact-card-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+      padding: 7px 11px;
+      background: var(--fact-head-bg);
+      border-bottom: 1px solid var(--fact-divider);
+    }
+
+    .fact-card.is-pass .fact-card-head { background: var(--fact-pass-head); }
+    .fact-card.is-warn .fact-card-head { background: var(--fact-warn-head); }
+    .fact-card.is-fail .fact-card-head { background: var(--fact-fail-head); }
+
+    .fact-card-title {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-weight: 700;
+      font-size: 12px;
+      letter-spacing: 0.02em;
+      color: var(--fact-accent);
+    }
+
+    .fact-card.is-pass .fact-card-title { color: var(--ok); }
+    .fact-card.is-warn .fact-card-title { color: var(--warn); }
+    .fact-card.is-fail .fact-card-title { color: var(--err); }
+
+    .fact-card-title svg {
+      width: 14px;
+      height: 14px;
+      flex-shrink: 0;
+    }
+
+    .fact-card-meta {
+      font-size: 10.5px;
+      font-weight: 600;
+      padding: 1px 7px;
+      border-radius: var(--radius-xs);
+      border: 1px solid var(--fact-border);
+      color: var(--fact-key);
+      background: var(--fact-bg);
+    }
+
+    .fact-card.is-pass .fact-card-meta {
+      color: var(--ok);
+      border-color: var(--fact-pass-border);
+      background: var(--ok-soft);
+    }
+
+    .fact-card.is-warn .fact-card-meta {
+      color: var(--warn);
+      border-color: var(--fact-warn-border);
+      background: var(--warn-soft);
+    }
+
+    .fact-card.is-fail .fact-card-meta {
+      color: var(--err);
+      border-color: var(--fact-fail-border);
+      background: var(--err-soft);
+    }
+
+    .fact-card-list {
+      list-style: none;
+      margin: 0;
+      padding: 4px 11px 6px;
+    }
+
+    .fact-card-item {
+      display: flex;
+      align-items: baseline;
+      gap: 8px;
+      padding: 4.5px 0;
+      border-bottom: 1px dashed var(--fact-divider);
+      margin: 0;
+    }
+
+    .fact-card-item:last-child { border-bottom: none; }
+
+    .fact-card-key {
+      flex-shrink: 0;
+      font-weight: 700;
+      color: var(--fact-key);
+      white-space: nowrap;
+    }
+
+    .fact-card-key::after {
+      content: "：";
+      opacity: 0.65;
+      font-weight: 400;
+    }
+
+    .fact-card.is-pass .fact-card-key { color: var(--fact-pass-key); }
+    .fact-card.is-warn .fact-card-key { color: var(--fact-warn-key); }
+    .fact-card.is-fail .fact-card-key { color: var(--fact-fail-key); }
+
+    .fact-card-val {
+      flex: 1;
+      min-width: 0;
+      color: var(--fact-val);
+      word-break: break-word;
+    }
+
+    .fact-card-val strong {
+      color: var(--text);
+      font-weight: 700;
+    }
+
+    .fact-card-val code {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      background: rgba(127, 156, 178, 0.14);
+      border-color: var(--fact-divider);
+      color: var(--text);
+    }
+
+    .fact-card-sub {
+      padding: 2px 0 2px 14px;
+      font-size: 11px;
+      color: var(--text-muted);
+      border-bottom: none;
+    }
+
     /* Composer */
     .composer-wrap {
       padding: 10px 20px 12px;
@@ -2821,15 +3020,66 @@
       .replace(/"/g, "&quot;");
   }
 
+  // Render deterministic backend auto-verification fact card as a distinct instrument ledger
+  function _renderFactCardHtml(rawMeta, rawBullets) {
+    const cleanMeta = String(rawMeta || "").replace(/^\s*[·•]\s*/, "").trim();
+    const lines = String(rawBullets || "").split("\n").filter((l) => l.trim());
+    const fullText = cleanMeta + "\n" + lines.join("\n");
+    let tone = "is-pass";
+    if (/SPEC_FAIL|直接矛盾|ERC\s*未通过|未通过（|已阻断/.test(fullText)) {
+      tone = "is-fail";
+    } else if (/未完全验收|未验证的题目要求|SIM_ONLY|ERC_ONLY|UNVALIDATED|毛刺风险|处毛刺|请人工核对/.test(fullText)) {
+      tone = "is-warn";
+    }
+    const fmtInline = (s) => escHtml(s)
+      .replace(/`([^`\n]+)`/g, "<code>$1</code>")
+      .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>")
+      .replace(/\*([^*\n]+)\*/g, "<em>$1</em>");
+
+    const iconSvg = tone === "is-fail"
+      ? `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="6.2"/><path d="M5.6 5.6l4.8 4.8M10.4 5.6l-4.8 4.8"/></svg>`
+      : (tone === "is-warn"
+        ? `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 2.2L14.2 13H1.8L8 2.2z"/><path d="M8 6.2v3.2M8 11.4h.01"/></svg>`
+        : `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 1.8l5.2 2.1v4.2c0 3.2-2.2 5.4-5.2 6.3-3-.9-5.2-3.1-5.2-6.3V3.9L8 1.8z"/><path d="M5.6 8.2l1.7 1.7 3.3-3.5"/></svg>`);
+
+    const itemsHtml = lines.map((line) => {
+      const isSub = /^\s{2,}[-*]\s+/.test(line);
+      const body = line.replace(/^\s*[-*]\s+/, "").trim();
+      if (isSub) {
+        return `<li class="fact-card-item fact-card-sub"><span class="fact-card-val">${fmtInline(body)}</span></li>`;
+      }
+      const kv = body.match(/^\*\*([^*]+?)\*\*\s*[：:]\s*(.*)$/);
+      if (kv) {
+        return `<li class="fact-card-item"><span class="fact-card-key">${escHtml(kv[1])}</span><span class="fact-card-val">${fmtInline(kv[2])}</span></li>`;
+      }
+      return `<li class="fact-card-item"><span class="fact-card-val">${fmtInline(body)}</span></li>`;
+    }).join("");
+
+    const metaHtml = cleanMeta ? `<span class="fact-card-meta">${escHtml(cleanMeta)}</span>` : "";
+    return `<div class="fact-card ${tone}" role="region" aria-label="系统自动核验事实卡">` +
+      `<div class="fact-card-head"><span class="fact-card-title">${iconSvg}<span>系统自动核验事实卡</span></span>${metaHtml}</div>` +
+      `<ul class="fact-card-list">${itemsHtml}</ul></div>`;
+  }
+
   // Lightweight safe offline Markdown renderer
   function renderMarkdown(md) {
     const src = String(md || "");
     const codeBlocks = [];
+    const factCards = [];
     let text = src.replace(/```([a-zA-Z0-9_-]*)\n([\s\S]*?)```/g, (_, lang, code) => {
       const idx = codeBlocks.length;
       codeBlocks.push(`<pre><code>${escHtml(code.replace(/\n$/, ""))}</code></pre>`);
       return `\u0000CODE${idx}\u0000`;
     });
+
+    text = text.replace(
+      /(?:^|\n)(?:---+[ \t]*\n+)?(?:\*\*)?【系统自动核验事实卡([^】]*)】(?:\*\*)?[ \t]*\n((?:[ \t]*[-*]\s+.+(?:\n|$))+)/g,
+      (_, meta, bullets) => {
+        const idx = factCards.length;
+        factCards.push(_renderFactCardHtml(meta, bullets));
+        return `\n\n\u0000FACT${idx}\u0000\n\n`;
+      }
+    );
 
     text = escHtml(text);
 
@@ -2869,11 +3119,12 @@
     const blocks = text.split(/\n{2,}/).map((b) => {
       const t = b.trim();
       if (!t) return "";
-      if (/^<(h[1-4]|ul|ol|table|pre)\b/.test(t) || /^\u0000CODE\d+\u0000$/.test(t)) return t;
+      if (/^<(h[1-4]|ul|ol|table|pre)\b/.test(t) || /^\u0000(?:CODE|FACT)\d+\u0000$/.test(t)) return t;
       return `<p>${t.replace(/\n/g, "<br/>")}</p>`;
     });
     let out = blocks.filter(Boolean).join("\n");
     out = out.replace(/\u0000CODE(\d+)\u0000/g, (_, i) => codeBlocks[Number(i)] || "");
+    out = out.replace(/\u0000FACT(\d+)\u0000/g, (_, i) => factCards[Number(i)] || "");
     return out;
   }
 

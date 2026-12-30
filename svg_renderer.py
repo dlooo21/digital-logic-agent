@@ -438,6 +438,14 @@ def _build_component_geometry(node: NodeInst, used_pin_names: set[str]) -> None:
         matched = next((k for k in pin_map if k.upper() == ref_p.upper()), None)
         if matched is not None:
             continue
+        # Package-level IC power pins (VCC/VDD/GND/VSS) are documented in the BOM footer;
+        # do not synthesize bogus extra signal input pins on gate/IC bodies when explicitly wired in nets.
+        if (
+            node.category != "peripheral"
+            and ref_p.upper() in ("VCC", "VDD", "GND", "VSS")
+            and (node.vcc_pin is not None or node.gnd_pin is not None)
+        ):
+            continue
         # synthesize graceful pin meta so renderer never drops a net
         inferred_dir = "out" if ref_p.upper().startswith(("Q", "Y", "Z", "W", "OUT", "RCO", "CO", "MAX")) else "in"
         inferred_side = "right" if inferred_dir == "out" else "left"
@@ -676,17 +684,35 @@ def _build_component_geometry(node: NodeInst, used_pin_names: set[str]) -> None:
                 p.local_y = 0.0
 
     elif st == "sw":
-        node.body_w = 46.0
-        node.body_h = 30.0
-        node.left_ext = 12.0
+        has_left_pin = len(pins) >= 2 or any(p.side == "left" for p in pins.values())
+        node.body_w = 56.0
+        node.body_h = 36.0
+        node.left_ext = STUB_LEN if has_left_pin else 10.0
         node.right_ext = STUB_LEN
-        node.top_ext = 16.0
+        node.top_ext = 18.0
         node.bot_ext = 16.0
-        for p in pins.values():
-            p.anchor_x = node.body_w / 2.0
-            p.anchor_y = 0.0
-            p.local_x = node.body_w / 2.0 + STUB_LEN
-            p.local_y = 0.0
+        plist = list(pins.values())
+        if len(plist) >= 2:
+            for idx, p in enumerate(plist):
+                if idx == 0 or p.side == "left" or p.name.upper() in ("IN", "P1", "A", "COM"):
+                    p.side = "left"
+                    p.anchor_x = -node.body_w / 2.0
+                    p.anchor_y = 0.0
+                    p.local_x = -node.body_w / 2.0 - node.left_ext
+                    p.local_y = 0.0
+                else:
+                    p.side = "right"
+                    p.anchor_x = node.body_w / 2.0
+                    p.anchor_y = 0.0
+                    p.local_x = node.body_w / 2.0 + node.right_ext
+                    p.local_y = 0.0
+        else:
+            for p in plist:
+                p.side = "right"
+                p.anchor_x = node.body_w / 2.0
+                p.anchor_y = 0.0
+                p.local_x = node.body_w / 2.0 + STUB_LEN
+                p.local_y = 0.0
 
     elif st == "pullup":
         lbl_str = f"{node.node_id} {node.value or '10kΩ'}".strip()
@@ -1163,7 +1189,14 @@ def _assign_columns_and_rows(
         cid for cid in comp_ids
         if not is_seq[cid] and not is_periph[cid] and cid not in pre_comb
     ]
-    periph_list = [cid for cid in comp_ids if is_periph[cid]]
+    in_periph_list = [
+        cid for cid in comp_ids
+        if is_periph[cid] and nodes[cid].symbol_type == "sw"
+    ]
+    periph_list = [
+        cid for cid in comp_ids
+        if is_periph[cid] and nodes[cid].symbol_type != "sw"
+    ]
 
     # Longest-path layering helper (cycle-safe)
     def _topo_layers(group: list[str], start_col: int) -> dict[str, int]:
@@ -1187,6 +1220,17 @@ def _assign_columns_and_rows(
         col_assign[nid] = 0
 
     next_col = 1
+    if in_periph_list:
+        two_pin_sw = [cid for cid in in_periph_list if len(nodes[cid].pins) >= 2]
+        one_pin_sw = [cid for cid in in_periph_list if len(nodes[cid].pins) < 2]
+        # 1-pin logic toggle switches are input sources: place alongside input ports in col 0
+        for cid in one_pin_sw:
+            col_assign[cid] = 0
+        # 2-pin inline switches sit directly after input ports before combinational logic
+        if two_pin_sw:
+            for cid in two_pin_sw:
+                col_assign[cid] = next_col
+            next_col += 1
     if pre_comb:
         pre_map = _topo_layers(pre_comb, next_col)
         col_assign.update(pre_map)
@@ -1252,16 +1296,31 @@ def _assign_columns_and_rows(
         nodes[nid].col = cidx
         columns[cidx].append(nodes[nid])
 
+    # Map each input switch to its shared-net input port (if any) so they sit cleanly adjacent in col 0
+    sw_paired_in: dict[str, str] = {}
+    for _nn, refs in signal_nets:
+        nids_in_net = [r.split(".", 1)[0] for r in refs]
+        ports_here = [nid for nid in nids_in_net if nodes[nid].kind == "in_port"]
+        sws_here = [nid for nid in nids_in_net if nodes[nid].kind == "comp" and nodes[nid].symbol_type == "sw"]
+        if ports_here and sws_here:
+            for sw_id in sws_here:
+                sw_paired_in.setdefault(sw_id, ports_here[0])
+
     # Initial natural ordering inside each column
     for cidx, col_nodes in enumerate(columns):
         if cidx == 0:
-            # Put CLK first, control/signals next, RST_N near bottom for clean bus drops
-            def _in_key(n: NodeInst) -> tuple[int, list[Any]]:
-                if n.port_kind == "clock" or n.label.upper() in ("CLK", "CP"):
-                    return (0, _natural_sort_key(n.label))
-                if n.port_kind in ("reset_n", "reset") or "RST" in n.label.upper() or "CLR" in n.label.upper():
-                    return (2, _natural_sort_key(n.label))
-                return (1, _natural_sort_key(n.label))
+            # Put CLK first, control/signals (with paired switches right beside them) next, RST_N near bottom
+            def _in_key(n: NodeInst) -> tuple[int, list[Any], int, list[Any]]:
+                base = nodes[sw_paired_in[n.node_id]] if n.node_id in sw_paired_in else n
+                is_sw_sub = 1 if n.node_id in sw_paired_in else 0
+                lbl = base.label if base.kind != "comp" else base.node_id
+                if base.port_kind == "clock" or lbl.upper() in ("CLK", "CP"):
+                    grp = 0
+                elif base.port_kind in ("reset_n", "reset") or "RST" in lbl.upper() or "CLR" in lbl.upper():
+                    grp = 2
+                else:
+                    grp = 1
+                return (grp, _natural_sort_key(lbl), is_sw_sub, _natural_sort_key(n.node_id))
             col_nodes.sort(key=_in_key)
         else:
             col_nodes.sort(key=lambda n: _natural_sort_key(n.label if n.kind != "comp" else n.node_id))
@@ -1418,6 +1477,10 @@ def _route_schematic(
     for info in net_info:
         nn = info["name"]
         touched_vcs = sorted({_pin_vc(p) for p in info["pins"]})
+        # If every pin of this net lands in the exact same vertical channel, route locally
+        # without reserving an unused top/bottom horizontal bus track or emitting a dangling tail!
+        if len(touched_vcs) <= 1:
+            info["bus"] = "local"
         if info["bus"] == "local":
             vc = touched_vcs[0]
             if nn not in vc_nets[vc]:
@@ -1622,23 +1685,34 @@ def _route_schematic(
             tx = vc_track_x[(vc, nn)]
             ys: list[float] = []
             for p in pins:
-                py = p.world_y
-                if _hits_other_horiz(nn, py, p.world_x, tx):
-                    # Jog cleanly right outside pin tip to a free horizontal micro-track
-                    stub_x = p.world_x + (6.0 if p.side == "right" else -6.0)
-                    jy = _alloc_clear_h_y(nn, py + 7.0, stub_x, tx, 1.0)
-                    _add_seg(nn, color, p.world_x, py, stub_x, py)
-                    _add_seg(nn, color, stub_x, py, stub_x, jy)
-                    _add_seg(nn, color, stub_x, jy, tx, jy)
-                    ys.append(jy)
+                if p.side in ("left", "right"):
+                    py = p.world_y
+                    if _hits_other_horiz(nn, py, p.world_x, tx):
+                        # Jog cleanly right outside pin tip to a free horizontal micro-track
+                        stub_x = p.world_x + (6.0 if p.side == "right" else -6.0)
+                        jy = _alloc_clear_h_y(nn, py + 7.0, stub_x, tx, 1.0)
+                        _add_seg(nn, color, p.world_x, py, stub_x, py)
+                        _add_seg(nn, color, stub_x, py, stub_x, jy)
+                        _add_seg(nn, color, stub_x, jy, tx, jy)
+                        ys.append(jy)
+                    else:
+                        _add_seg(nn, color, p.world_x, py, tx, py)
+                        ys.append(py)
                 else:
-                    _add_seg(nn, color, p.world_x, py, tx, py)
-                    ys.append(py)
-            if ys:
+                    # Top/bottom pin in a single-vc local net: river-route to its dedicated escape Y
+                    pref_jy = pin_escape_y.get((p.comp_id, p.name), p.world_y)
+                    step_d = -1.0 if p.side == "top" else 1.0
+                    jy = _alloc_clear_h_y(nn, pref_jy, p.world_x, tx, step_d)
+                    _add_seg(nn, color, p.world_x, p.world_y, p.world_x, jy)
+                    _add_seg(nn, color, p.world_x, jy, tx, jy)
+                    ys.append(jy)
+            if len(ys) >= 2:
                 _add_seg(nn, color, tx, min(ys), tx, max(ys))
-            # Only place a vertical trunk net label when it's tall enough AND not part of a dense bus (> 4 nets in channel)
-            if len(ys) >= 2 and (max(ys) - min(ys)) > 48 and len(vc_nets.get(vc, [])) <= 4 and not nn.startswith("__"):
-                net_labels.append((nn, tx + 4.0, (min(ys) + max(ys)) / 2.0 - 4.0, color))
+            # Only place a vertical trunk net label when it fits cleanly inside the channel without crossing sibling tracks or hitting next-column power symbols
+            if len(ys) >= 2 and (max(ys) - min(ys)) > 48 and len(vc_nets.get(vc, [])) == 1 and not nn.startswith("__"):
+                lbl_w = _text_width_est(nn, 11.0) + 6.0
+                if tx + 4.0 + lbl_w <= vc_x_start[vc] + chan_w[vc] - 4.0:
+                    net_labels.append((nn, tx + 4.0, (min(ys) + max(ys)) / 2.0 - 4.0, color))
             continue
 
         # Bus-routed net (top or bottom horizontal channel)
@@ -1648,10 +1722,11 @@ def _route_schematic(
             by_vc[_pin_vc(p)].append(p)
 
         bus_xs: list[float] = []
+        need_bus_span = len(by_vc) >= 2
         for vc, vpins in by_vc.items():
             tx = vc_track_x[(vc, nn)]
             bus_xs.append(tx)
-            all_y = [hy]
+            all_y = [hy] if need_bus_span else []
             for p in vpins:
                 if p.side in ("left", "right"):
                     py = p.world_y
@@ -1845,14 +1920,15 @@ def _render_power_groups(
             groups[(p.comp_id, p.side, kind)].append(p)
 
     for (_cid, side, kind), plist in groups.items():
+        has_both = ((_cid, side, "VCC") in groups) and ((_cid, side, "GND") in groups)
         if len(plist) == 1:
-            out.extend(_render_power_symbol(plist[0], kind, palette, offset_idx=0))
+            out.extend(_render_power_symbol(plist[0], kind, palette, offset_idx=(1 if (has_both and kind == "GND") else 0)))
             continue
         col = palette["vcc"] if kind == "VCC" else palette["gnd"]
         if side in ("left", "right"):
             plist.sort(key=lambda p: p.world_y)
-            sign = -1.0 if side == "left" else 1.0
-            bus_x = (min(p.world_x for p in plist) - 10.0) if side == "left" else (max(p.world_x for p in plist) + 10.0)
+            rail_off = 22.0 if (has_both and kind == "GND") else 10.0
+            bus_x = (min(p.world_x for p in plist) - rail_off) if side == "left" else (max(p.world_x for p in plist) + rail_off)
             y_min = plist[0].world_y
             y_max = plist[-1].world_y
             for p in plist:
@@ -1873,7 +1949,8 @@ def _render_power_groups(
                 out.append(f'<line x1="{_fmt(bus_x - 2.2)}" y1="{_fmt(gy + 7)}" x2="{_fmt(bus_x + 2.2)}" y2="{_fmt(gy + 7)}" stroke="{col}" stroke-width="1.4"/>')
         else:
             plist.sort(key=lambda p: p.world_x)
-            bus_y = (min(p.world_y for p in plist) - 8.0) if side == "top" else (max(p.world_y for p in plist) + 8.0)
+            rail_off = 18.0 if (has_both and kind == "GND") else 8.0
+            bus_y = (min(p.world_y for p in plist) - rail_off) if side == "top" else (max(p.world_y for p in plist) + rail_off)
             x_min = plist[0].world_x
             x_max = plist[-1].world_x
             mx = (x_min + x_max) / 2.0
@@ -2248,11 +2325,27 @@ def _render_node(node: NodeInst, palette: dict[str, Any]) -> list[str]:
 
     # ---- Switch Symbol ----
     elif st == "sw":
-        out.append(f'<rect x="{_fmt(x1)}" y="{_fmt(y1)}" width="{_fmt(bw)}" height="{_fmt(bh)}" rx="4" fill="{ic_fill}" stroke="{stroke}" stroke-width="1.6" stroke-dasharray="3 2"/>')
-        out.append(f'<circle cx="{_fmt(x1 + 11)}" cy="{_fmt(cy)}" r="3" fill="{body_fill}" stroke="{stroke}" stroke-width="1.6"/>')
-        out.append(f'<circle cx="{_fmt(x2 - 11)}" cy="{_fmt(cy)}" r="3" fill="{body_fill}" stroke="{stroke}" stroke-width="1.6"/>')
-        out.append(f'<line x1="{_fmt(x1 + 13)}" y1="{_fmt(cy - 1)}" x2="{_fmt(x2 - 13)}" y2="{_fmt(cy - 10)}" stroke="{stroke}" stroke-width="2.0" stroke-linecap="round"/>')
-        out.append(f'<text x="{_fmt(cx)}" y="{_fmt(y1 - 5)}" text-anchor="middle" font-size="11.5" font-weight="700" fill="{text_col}">{_esc(node.label or node.node_id)}</text>')
+        is_two_pin = len(node.pins) >= 2
+        out.append(f'<rect x="{_fmt(x1)}" y="{_fmt(y1)}" width="{_fmt(bw)}" height="{_fmt(bh)}" rx="5" fill="{ic_fill}" stroke="{stroke}" stroke-width="1.6"/>')
+        if is_two_pin:
+            out.append(f'<line x1="{_fmt(x1)}" y1="{_fmt(cy)}" x2="{_fmt(x1 + 11)}" y2="{_fmt(cy)}" stroke="{stroke}" stroke-width="1.7"/>')
+            out.append(f'<line x1="{_fmt(x2 - 11)}" y1="{_fmt(cy)}" x2="{_fmt(x2)}" y2="{_fmt(cy)}" stroke="{stroke}" stroke-width="1.7"/>')
+            out.append(f'<circle cx="{_fmt(x1 + 13)}" cy="{_fmt(cy)}" r="2.8" fill="{body_fill}" stroke="{stroke}" stroke-width="1.6"/>')
+            out.append(f'<circle cx="{_fmt(x2 - 13)}" cy="{_fmt(cy)}" r="2.8" fill="{body_fill}" stroke="{stroke}" stroke-width="1.6"/>')
+            out.append(f'<line x1="{_fmt(x1 + 15.5)}" y1="{_fmt(cy - 1)}" x2="{_fmt(x2 - 14)}" y2="{_fmt(cy - 9)}" stroke="{stroke}" stroke-width="2.0" stroke-linecap="round"/>')
+        else:
+            # Single-output SPDT logic level switch module (internal H=1 / L=0 rails -> OUT pole)
+            vcc_c = palette["vcc"]
+            gnd_c = palette["gnd"]
+            out.append(f'<text x="{_fmt(x1 + 8.5)}" y="{_fmt(cy - 5.5)}" text-anchor="middle" font-size="9.5" font-weight="700" fill="{vcc_c}">1</text>')
+            out.append(f'<text x="{_fmt(x1 + 8.5)}" y="{_fmt(cy + 12.0)}" text-anchor="middle" font-size="9.5" font-weight="700" fill="{gnd_c}">0</text>')
+            out.append(f'<circle cx="{_fmt(x1 + 18)}" cy="{_fmt(cy - 8.5)}" r="2.6" fill="{vcc_c}" stroke="{vcc_c}" stroke-width="1.2"/>')
+            out.append(f'<circle cx="{_fmt(x1 + 18)}" cy="{_fmt(cy + 8.5)}" r="2.6" fill="{body_fill}" stroke="{gnd_c}" stroke-width="1.5"/>')
+            out.append(f'<line x1="{_fmt(x2 - 11)}" y1="{_fmt(cy)}" x2="{_fmt(x2)}" y2="{_fmt(cy)}" stroke="{stroke}" stroke-width="1.8"/>')
+            out.append(f'<line x1="{_fmt(x2 - 14)}" y1="{_fmt(cy)}" x2="{_fmt(x1 + 20.5)}" y2="{_fmt(cy - 7.5)}" stroke="{stroke}" stroke-width="2.0" stroke-linecap="round"/>')
+            out.append(f'<circle cx="{_fmt(x2 - 14)}" cy="{_fmt(cy)}" r="2.8" fill="{body_fill}" stroke="{stroke}" stroke-width="1.7"/>')
+        lbl = f"{node.node_id}({node.label})" if (node.label and node.label != node.node_id) else node.node_id
+        out.append(f'<text x="{_fmt(cx)}" y="{_fmt(y1 - 5)}" text-anchor="middle" font-size="11.5" font-weight="700" fill="{text_col}">{_esc(lbl)}</text>')
 
     # ---- Pull-up Compact Symbol (VCC T-bar + zigzag resistor, pin 1 bottom) ----
     elif st == "pullup":

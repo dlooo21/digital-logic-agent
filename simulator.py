@@ -1004,6 +1004,64 @@ def check_erc(netlist: dict[str, Any]) -> dict[str, Any]:
                     pin="CLR_N",
                     net="GND",
                 )
+            if cn.get_pin_net(cid, "S0") == "GND" and cn.get_pin_net(cid, "S1") == "GND":
+                out_nets_194 = {cn.get_pin_net(cid, p) for p in ("Q0", "Q1", "Q2", "Q3")}
+                ext_out_nets = {str(o.get("net") or "") for o in (cn.netlist.get("outputs") or []) if isinstance(o, dict)}
+                if any(n and (n in ext_out_nets or len(cn.net_nodes.get(n) or []) >= 2) for n in out_nets_194):
+                    _add_warn(
+                        "SHIFT_REG_HOLD_LOCKED",
+                        "semantic_warning",
+                        f"静态语义告警: {cid} (74HC194) 的模式端 S1/S0 永久接 GND，移位寄存器在未清零时将一直处于保持态（不会移位或并行置数）",
+                        component=cid,
+                        pin="S0",
+                        net="GND",
+                    )
+        if cname in ("74HC151", "74HC153"):
+            if cn.get_pin_net(cid, "E_N") == "VCC":
+                out_pins_mux = ("Y", "Y_N") if cname == "74HC151" else ("Y",)
+                out_nets_mux = {cn.get_pin_net(cid, p) for p in out_pins_mux}
+                ext_out_nets = {str(o.get("net") or "") for o in (cn.netlist.get("outputs") or []) if isinstance(o, dict)}
+                if any(n and (n in ext_out_nets or len(cn.net_nodes.get(n) or []) >= 2) for n in out_nets_mux):
+                    fixed_desc = "输出 Y 恒为 0、Y_N 恒为 1" if cname == "74HC151" else "输出 Y 恒为 0"
+                    _add_warn(
+                        "MUX_DISABLED",
+                        "semantic_warning",
+                        f"静态语义告警: {cid} ({cname}) 的低有效使能端 E_N 永久接 VCC，芯片被禁用，{fixed_desc}（正常使能应接 GND 或低有效使能信号）",
+                        component=cid,
+                        pin="E_N",
+                        net="VCC",
+                    )
+        if cname == "74HC138":
+            bad_en_138 = []
+            if cn.get_pin_net(cid, "G1") == "GND":
+                bad_en_138.append("G1=GND")
+            if cn.get_pin_net(cid, "G2A_N") == "VCC":
+                bad_en_138.append("G2A_N=VCC")
+            if cn.get_pin_net(cid, "G2B_N") == "VCC":
+                bad_en_138.append("G2B_N=VCC")
+            if bad_en_138:
+                out_nets_138 = {cn.get_pin_net(cid, f"Y{i}_N") for i in range(8)}
+                ext_out_nets = {str(o.get("net") or "") for o in (cn.netlist.get("outputs") or []) if isinstance(o, dict)}
+                if any(n and (n in ext_out_nets or len(cn.net_nodes.get(n) or []) >= 2) for n in out_nets_138):
+                    _add_warn(
+                        "DECODER_DISABLED",
+                        "semantic_warning",
+                        f"静态语义告警: {cid} (74HC138) 的使能端永久无效（{', '.join(bad_en_138)}），全部输出 Y0_N..Y7_N 恒为 1（正常使能需 G1=VCC 且 G2A_N=G2B_N=GND）",
+                        component=cid,
+                    )
+        if cname in ("74HC374", "74HC573"):
+            if cn.get_pin_net(cid, "OE_N") == "VCC":
+                out_nets_tri = {cn.get_pin_net(cid, f"Q{i}") for i in range(8)}
+                ext_out_nets = {str(o.get("net") or "") for o in (cn.netlist.get("outputs") or []) if isinstance(o, dict)}
+                if any(n and (n in ext_out_nets or len(cn.net_nodes.get(n) or []) >= 2) for n in out_nets_tri):
+                    _add_warn(
+                        "OUTPUT_DISABLED_HIGH_Z",
+                        "semantic_warning",
+                        f"静态语义告警: {cid} ({cname}) 的低有效输出使能端 OE_N 永久接 VCC，输出 Q0..Q7 将永久处于高阻态 Z（内部寄存/锁存并未停止，如需对外输出请将 OE_N 接 GND 或有效使能）",
+                        component=cid,
+                        pin="OE_N",
+                        net="VCC",
+                    )
         if cname == "74HC74":
             dff_units.append(cid)
             pre_net = cn.get_pin_net(cid, "PRE_N")
@@ -3543,7 +3601,7 @@ def _detect_async_cascade_directions(
             segments: list[list[int]] = []
             cur_seg: list[int] = []
             has_unknown_gap = False
-            for st in run_states[:32]:
+            for st in run_states[:min(len(run_states), 256)]:
                 regs = st.get("regs") or {}
                 b0 = str(regs.get(f0, ""))
                 b1 = str(regs.get(f1, ""))

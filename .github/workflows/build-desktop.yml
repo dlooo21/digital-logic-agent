@@ -42,6 +42,7 @@ jobs:
           $env:BUILD_PYTHON = (Get-Command python).Source
           pwsh -File packaging/build_windows.ps1
           Compress-Archive -Path dist/DigitalLogicAgent/* -DestinationPath dist/DigitalLogicAgent-Windows-x64.zip -Force
+          python packaging/audit_release_bundle.py --platform windows --dir dist/DigitalLogicAgent --zip dist/DigitalLogicAgent-Windows-x64.zip
       - uses: actions/upload-artifact@v4
         with:
           name: DigitalLogicAgent-Windows-x64
@@ -60,7 +61,9 @@ jobs:
       - name: Install desktop packaging dependencies
         run: python3 -m pip install --progress-bar off -r packaging/requirements-desktop.txt
       - name: Build DigitalLogicAgent.app + DMG
-        run: bash packaging/build_macos.sh
+        run: |
+          bash packaging/build_macos.sh
+          python3 packaging/audit_release_bundle.py --platform macos --dir dist/DigitalLogicAgent.app --dmg dist/DigitalLogicAgent-macOS.dmg
       - uses: actions/upload-artifact@v4
         with:
           name: DigitalLogicAgent-macOS-arm64
