@@ -32,7 +32,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
-APP_VERSION = "0.3.1"
+APP_VERSION = "0.3.2"
 DEFAULT_UPDATE_REPO = "dlooo21/digital-logic-agent"
 
 PROVIDER_MODES = ("managed_strata", "custom_local", "cloud", "workbench_only")

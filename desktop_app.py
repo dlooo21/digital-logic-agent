@@ -519,6 +519,8 @@ def main() -> int:
         try:
             import ssl
             import webview
+            import msi_synth
+            import selector_synth
             ctx = app._safe_ssl_context()
             runtime_config._safe_https_opener()
             if not ctx.check_hostname or ctx.verify_mode != ssl.CERT_REQUIRED:

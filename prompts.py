@@ -684,12 +684,15 @@ TOOLS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "build_seq_module",
-            "description": "库存感知的通用参数化时序模块综合（3 种 kind）：frequency_divider（74HC161+74HC74 通用整数/半整数等间隔分频器，只需 divisor，可选 duty_cycle/output/reset_n_net）；counter_stage（74HC161/191 计数级，需 id/chip 和 modulus 或 end_value）；display_driver（74HC48+SEG7_CC 显示级，需 decoder_id/display_id/bcd_nets）。接线参数数组（q_nets/bcd_nets）低位在前；apply 默认 true。生成后须由你自行编写与题目一致的 simulate_netlist 激励和 assertions 完成正式验收。",
+            "description": "库存感知时序综合。counter_lut 在空板以74HC161计数寻址，按两行控制表合并列并自动仿真，需 selector，四位行选74HC153，八位行选74HC151。其余类型需另行编写仿真激励断言：frequency_divider（74HC161+74HC74 整数/半整数等间隔分频，只需 divisor，可选 duty_cycle/output/reset_n_net）；counter_stage（74HC161/191 计数级，需 id/chip 和 modulus 或 end_value）；display_driver（74HC48+SEG7_CC 显示级，需 decoder_id/display_id/bcd_nets）。q_nets/bcd_nets 低位在前；apply 默认 true。",
             "parameters": {
                 "type": "object", "required": ["kind"], "additionalProperties": False,
                 "properties": {
-                    "kind": {"type": "string", "enum": ["counter_stage", "display_driver", "frequency_divider"],
-                             "description": "通用时序模块类型：counter_stage / display_driver / frequency_divider。"},
+                    "kind": {"type": "string", "enum": ["counter_stage", "display_driver", "frequency_divider", "counter_lut"]},
+                    "selector": {"type": "string", "enum": ["74HC151", "74HC153"]},
+                    "control": {"type": "string", "description": "counter_lut 控制输入名，题干可提取时省略"},
+                    "rows": {"type": "array", "items": {"type": "string"}, "minItems": 2, "maxItems": 2,
+                             "description": "counter_lut 的控制0和1两行等长二进制序列，题干可提取时省略"},
                     "divisor": {"type": "number", "description": "frequency_divider 专用，整数 2–16 或半整数 1.5–7.5。"},
                     "duty_cycle": {"type": "number", "description": "可选，0 到 1 之间且高电平为整数个半拍。省略时尽量接近一半，等距时选较短的高电平。"},
                     "output": {"type": "string", "description": "分频输出端口，默认 OUT。"},

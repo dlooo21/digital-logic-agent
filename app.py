@@ -327,6 +327,7 @@ _CORE_CODE_FILES: tuple[str, ...] = (
     "logic_verifier.py",
     "comb_synth.py",
     "msi_synth.py",
+    "selector_synth.py",
     "chips.py",
     "prompts.py",
     "svg_renderer.py",
@@ -10401,6 +10402,157 @@ def _extract_semantic_warnings(erc: dict[str, Any] | None) -> list[str]:
     return [str(w) for w in (erc.get("warnings") or []) if ("静态语义告警" in str(w) or "未定义的网络" in str(w) or "有效驱动源" in str(w))][:12]
 
 
+def _stalled_draft_hint(sess, history):
+    """Detect ineffective tool families even when their JSON arguments keep changing."""
+    obs = sess.get("session_failed_obligations") or []
+    if not sess.get("draft_netlist"):
+        return ""
+    reads = 0
+    rejected = []
+    for msg in reversed(history):
+        if msg.get("role") == "user":
+            break
+        if msg.get("role") != "tool":
+            continue
+        if msg.get("name") in ("verify_logic", "lookup_chip", "get_netlist_state"):
+            reads += 1
+        else:
+            try:
+                res = json.loads(msg.get("content", ""))
+            except (TypeError, ValueError):
+                break
+            if not isinstance(res, dict) or res.get("code") not in (
+                    "NOOP_PATCH", "DUPLICATE_FAILED_CALL", "DUPLICATE_READ", "ELECTRICAL_CONFLICT_REJECTED",
+                    "DRIVER_CONFLICT", "PIN_CONFLICT_IN_PATCH", "COMBINATIONAL_FEEDBACK_OSCILLATION"):
+                break
+            if res.get("code") != "DUPLICATE_READ":
+                rejected.append(str(res.get("error") or res["code"])[:150])
+            reads += 1
+        if reads >= 3:
+            break
+    erc = (sess.get("artifacts") or {}).get("erc") or {}
+    if reads < 3 or (not obs and len(rejected) < 2 and not erc.get("errors")):
+        return ""
+    draft = sess["draft_netlist"]
+    targets = {str((o.get("assertion") or {}).get("output")) for o in obs if (o.get("assertion") or {}).get("output")}
+    active, _ = _compute_active_output_cone(draft, sorted(targets) or None)
+    unused = [str(c["id"]) for c in draft["components"] if c.get("id") and c["id"] not in active]
+    hint = "连续三次只读或无效修改，失败条件未改变。先检查输出驱动路径，用最小改线再按原工况仿真，停止逐值枚举。"
+    if active and unused:
+        hint += "没有参与目标输出的器件（先核对是否漏接）：" + "、".join(unused[:8]) + "。"
+    if rejected:
+        hint += "最近一次未提交的修改：" + rejected[0]
+    if erc.get("errors"):
+        hint += "先修复电气错误：" + str(erc["errors"][:2])[:300]
+    return hint + json.dumps(_format_blocking_obligations(obs[:2]), ensure_ascii=False)[:600]
+
+
+def _try_selector_repair(sess, history, theme):
+    import selector_synth
+    task = sess.get("initial_user_request")
+    source = selector_synth.task_table(task)
+    if not source or sess.get("archived_messages") or not history:
+        return None
+    users = [m for m in history if m.get("role") == "user"]
+    if (not users or users[0].get("content") != task or any(m.get("attachments") for m in users)
+            or any(not re.fullmatch(r"(?:继续|继续做|continue)[。！! ]*", str(m.get("content")), re.I) for m in users[1:])):
+        return None
+    selector = "74HC151" if len(source[1][0]) == 8 else "74HC153"
+    res, art, _ = _counter_lut(sess, {"selector": selector}, theme, repair=True)
+    if not res.get("ok"):
+        return None
+    return _selector_report(sess, source, res, repaired=True), art
+
+
+def _selector_report(sess, source, res, *, repaired=False):
+    control, rows = source
+    selector = res["selector"]
+    pins = "、".join(f"Q{i} → S{i}" for i in range(len(rows[0]).bit_length()-1))
+    lines = ["已保留失败草稿的检查点，按地址逐列合并后两个工况均通过复验。" if repaired else
+             "计数寻址方案已完成接线、双工况验收与出图。",
+             f"\n**接线**  74HC161 自由计数，低位接 {selector} 的选择端（{pins}），使能端 E_N 接地。",
+             "从 I0 起依次接 " + "、".join(res["columns"]) + "。"]
+    if "CTRL_INV" in res["columns"]:
+        lines.append(f"CTRL_INV 是 {control} 经过 74HC04 后的反相信号。")
+    lines.extend(f"- {control}={i} 时，{res['output']} 循环输出 `{row}`" for i, row in enumerate(rows))
+    lines.append("\n" + _build_deterministic_delivery_fact_card(sess))
+    return "\n".join(lines)
+
+
+def _counter_lut(sess, args, theme, *, repair=False, apply=True):
+    """Synthesize on a private draft. A failed verification cannot replace any wiring."""
+    import selector_synth
+
+    def reject(reason):
+        return ({"ok": False, "applied": False, "code": "LUT_REJECTED", "error": reason},
+                None, {"ok": False, "progress": False, "summary": reason[:100]})
+
+    draft = sess.get("draft_netlist") or (sess.get("artifacts") or {}).get("netlist") or {}
+    rev = int(sess.get("netlist_rev") or 0)
+    if draft.get("components") and not repair:
+        return reject("当前板已有器件。仅允许在空板使用计数查找表综合，已有设计请局部修改。")
+    if set(args) - {"kind", "chip", "selector", "control", "rows", "output", "base_rev", "apply", "validate", "auto_sim"}:
+        return reject("存在查找表不支持的约束，请改用手动接线。")
+    task_text = sess.get("initial_user_request")
+    source = selector_synth.task_table(task_text)
+    if source and not repair and (sess.get("full_requirement_text") or task_text).strip() != task_text.strip():
+        return reject("题目已追加条件，不能沿用原始控制表，请核对后手动设计。")
+    control, rows = source or (args.get("control"), args.get("rows"))
+    if (args.get("chip", "74HC161") != "74HC161"
+            or str(args.get("control", control)).upper() != str(control).upper() or args.get("rows", rows) != rows):
+        return reject("计数器、控制名或序列与原始题干不符，请核对。")
+    output = args.get("output", "Y")
+    selector = args.get("selector")
+    if source and selector is None:
+        selector = "74HC151" if len(rows[0]) == 8 else "74HC153"
+    obs = sess.get("session_failed_obligations") or []
+    if repair:
+        fp = _canonical_netlist_fp(draft)
+        if (not source or not obs or sess.get("completed_boards") or sess.get("spec_validated_rev") == rev
+                or len(draft.get("outputs", [])) != 1
+                or any(o.get("type") != "output_sequence" or o.get("elec_fp") != fp
+                       or o.get("rev") != rev for o in obs)):
+            return reject("当前草稿不满足同一电路的失败复验条件。")
+        output = draft["outputs"][0]["name"]
+        kinds = {c["chip"] for c in draft["components"]}
+        if not {"74HC161", selector} <= kinds or not kinds <= {"74HC161", selector, "74HC04", "74HC86", "74HC00", "74HC20"}:
+            return reject("草稿含其他模块，保留原设计。")
+    horizon = max((int(o.get("min_cycles") or 0) for o in obs), default=0)
+    resets = {int(o.get("reset_cycles", 1)) for o in obs}
+    if len(resets) > 1:
+        return reject("不同复位条件需要分别复验。")
+    try:
+        patch, columns = selector_synth.make_patch(rows, control, output, selector, horizon, next(iter(resets), 1))
+    except ValueError as exc:
+        return reject(str(exc))
+    if repair:
+        patch.update(reset_draft=True, base_rev=rev, confirm_discard_rev=rev,
+                     reset_reason="原序列验收失败，保留旧板并改用同一计数器与选择器按列综合")
+    fields = _new_session_fields()
+    trial = {k: copy.deepcopy(sess.get(k, v)) for k, v in fields.items()}
+    result, art, meta = _execute_tool("patch_netlist", patch, trial, theme, enforce_inventory=True)
+    if (not result.get("ok") or (result.get("spec_check") or {}).get("status") != "SPEC_PASS"
+            or trial["session_failed_obligations"] or trial["spec_validated_rev"] != trial["netlist_rev"]):
+        return reject(str(result.get("error") or "未通过全部验收，未改动草稿。")[:480])
+    if repair:
+        rendered, art, meta = _execute_tool("render_schematic", {}, trial, theme)
+        if not rendered.get("ok") or not _evaluate_delivery_gate(trial, mode="final")["delivery_complete"]:
+            return reject("替代电路未达到交付门槛，原草稿已保留。")
+    measured = (trial.get("last_sim") or {}).get("sequences", {}).get(output, "")
+    expected = "".join(bits * (patch["cycles"] // (2 * len(bits))) for bits in rows)
+    if measured != expected:
+        return reject("输出与从地址零开始的完整逐拍序列不一致，未改动草稿。")
+    if apply:
+        sess.update({k: v for k, v in trial.items() if k in fields and v != sess.get(k)})
+    else:
+        return (dict(ok=True, applied=False, preview=True, columns=columns), None,
+                dict(ok=True, progress=False, summary="查找表综合预览，草稿未修改"))
+    result.update(applied=True, columns=columns, rows=rows, selector=selector, output=output,
+                  components=[c["chip"] for c in trial["draft_netlist"]["components"]],
+                  hint="两工况已通过独立仿真，调用 render_schematic 出图，不必重复接线。")
+    return result, art, meta
+
+
 def _execute_tool(
     name: str,
     arguments: dict[str, Any],
@@ -10503,6 +10655,8 @@ def _execute_tool(
         cur_draft = sess.get("draft_netlist") or (sess.get("artifacts") or {}).get("netlist")
         eff_inv = _effective_session_inventory(sess)
         if name == "build_seq_module":
+            if arguments.get("kind") == "counter_lut":
+                return _counter_lut(sess, arguments, theme, apply=apply_flag)
             import seq_synth
 
             try:
@@ -15060,11 +15214,8 @@ def _sanitize_messages_for_llm(
 
 
 def _compact_selector_task(text):
-    """Small control tables need column factoring, not a separate mux per row."""
-    if not isinstance(text, str) or len(text) > 480 or not re.search(r"选择器|MUX|74HC15[13]", text, re.I):
-        return False
-    words = re.findall(r"(?<!\d)[01]{2,16}(?!\d)", text)
-    return len(words) == 2 and len(words[0]) == len(words[1]) and len(words[0]) in (2, 4, 8, 16)
+    import selector_synth
+    return selector_synth.task_table(text) is not None
 
 
 def _template_request(text):
@@ -15118,8 +15269,26 @@ def _stream_strata_completion(
             if msg.get("role") == "user" and isinstance(msg.get("content"), str):
                 user_task = msg["content"]
                 break
-        payload["tools"] = [t for t in prompts.TOOLS if t["function"]["name"] != "list_lab_templates"
-                            or _template_request(user_task)]
+        blocked_tools = set((run_ctx or {}).get("cooldown_tools", ()))
+        if not _template_request(user_task):
+            blocked_tools.add("list_lab_templates")
+        payload["tools"] = [t for t in prompts.TOOLS if t["function"]["name"] not in blocked_tools]
+        if (run_ctx or {}).get("selector_plan") and not run_ctx.get("steer_order"):
+            # Never ask the model to transcribe the extracted table into JSON.
+            for tool in payload["tools"]:
+                if tool["function"]["name"] == "build_seq_module":
+                    spec = copy.deepcopy(tool)
+                    spec["function"]["parameters"]["properties"] = {
+                        "kind": {"type": "string", "enum": ["counter_lut"]},
+                        "output": {"type": "string", "description": "输出名，默认 Y"},
+                    }
+                    spec["function"]["description"] = (
+                        "选择 kind=counter_lut 即可按原始题干进行计数寻址综合。仅传 kind 和 output。"
+                        "控制信号、数据表和选择器容量由程序处理。也可用 patch_netlist 自行设计。")
+                    spec["function"]["parameters"]["properties"]["apply"] = {
+                        "type": "boolean", "description": "默认采用此方案，如需其他结构可传 false 仅作预览并转入手动设计。"}
+                    payload["tools"] = [spec]
+                    break
         payload["tool_choice"] = "auto"
     # Qwen4 has no native 'medium' effort (Strata maps medium -> high); normalize medium -> low defensively.
     eff_clean = "low" if reasoning_effort == "medium" else reasoning_effort
@@ -18744,7 +18913,9 @@ def _run_agent_worker(
             session_overrides=active_sess_ov,
             harness_profile=active_harness_profile,
         )
-        compact_selector = reasoning_effort == "auto" and not turn_attachments and _compact_selector_task(user_message)
+        compact_selector = (reasoning_effort == "auto" and not turn_attachments and not had_draft_at_turn_start
+                            and len(history) == 1 and not sess.get("archived_messages") and not sess.get("completed_boards")
+                            and _compact_selector_task(user_message))
         if is_pure_continue_msg and sess.get("session_failed_obligations"):
             pending = _format_blocking_obligations(sess["session_failed_obligations"])
             frozen_sys_prompt += (
@@ -18753,10 +18924,15 @@ def _run_agent_worker(
                 + json.dumps(pending, ensure_ascii=False)[:2500]
             )
         if compact_selector:
+            import selector_synth
+            selector_source = selector_synth.task_table(user_message)
+            capacity = len(selector_source[1][0])
+            compatible_mux = "74HC151" if capacity == 8 else "74HC153"
             frozen_sys_prompt += (
-                "\n短控制表先按列合并。用计数地址选择列，控制量保留为数据变量，按两种控制条件逐列化简，"
-                "相同信号共用一个驱动。不要为每行重复搭一套选择器。74HC151 每片只有 A 单元，禁止并联推挽输出。"
-                "先一次查齐芯片，再提交完整网表，按两种控制条件分别核验，保持原题位序。"
+                f"\n本题有完整双工况表，每行 {capacity} 位，单片容量匹配的是 {compatible_mux}。"
+                "若选择计数寻址查找表方案，直接调用 build_seq_module(kind='counter_lut',output='Y')。"
+                "程序从题干读取控制变量与两行序列，自动接线、生成激励并验收，不用抄写序列或查引脚。"
+                "成功后程序将根据实测结果出图并汇总。"
             )
         sys_prompt_fp = hashlib.sha256(frozen_sys_prompt.encode("utf-8")).hexdigest()[:12]
 
@@ -19476,6 +19652,8 @@ def _run_agent_worker(
             )
             return True
 
+        last_repair_rev = -1
+        selector_commit = None
         for round_idx in range(1, MAX_TOOL_ROUNDS + 1):
             empty_nudge_cooldown = max(0, empty_nudge_cooldown - 1)
             if recent_tool_rounds and recent_tool_rounds[-1]["round"] != round_idx - 1:
@@ -19501,6 +19679,49 @@ def _run_agent_worker(
                 break
             _consume_steer_queue()
             round_t0 = time.monotonic()
+            run["selector_plan"] = compact_selector and round_idx == 1
+            run["cooldown_tools"] = []
+            if (compact_selector and selector_commit and not run.get("steer_order")
+                    and selector_commit[0] == sess.get("netlist_rev") == sess.get("spec_validated_rev")):
+                with sess["lock"]:
+                    rendered, art, _ = _execute_tool("render_schematic", {}, sess, theme)
+                    ready = rendered.get("ok") and _evaluate_delivery_gate(sess, mode="final")["delivery_complete"]
+                if ready and not cancel_ev.is_set() and not run["interrupt_event"].is_set():
+                    reply = _selector_report(sess, selector_source, selector_commit[1])
+                    if art:
+                        emit_sse("artifact", art)
+                    emit_sse("content", {"delta": reply})
+                    history.append(dict(role="assistant", content=reply, turn_id=turn_id,
+                                        round=round_idx, display_kind="final"))
+                    completed_naturally = True
+                    final_status = stop_reason = "completed"
+                    delivery_status = "complete"
+                    break
+                selector_commit = None
+            stalled = ""
+            if (reasoning_effort == "auto" and not turn_attachments and not run.get("steer_order")
+                    and not is_qa_only_msg and not is_analysis_or_derivation_only and sess.get("draft_netlist")):
+                prior = history[:-1] if round_idx == 1 and is_pure_continue_msg else history
+                stalled = _stalled_draft_hint(sess, prior)
+                if stalled and last_repair_rev != sess.get("netlist_rev"):
+                    run["cooldown_tools"] = ["verify_logic", "lookup_chip", "get_netlist_state"]
+                    transient_nudge, transient_nudge_kind = stalled, "diagnose_stalled"
+                    if sess.get("session_failed_obligations"):
+                        emit_sse("notice", {"level": "warn", "message": stalled.split("。")[0] + "。正在检查输出驱动路径。"})
+                        with sess["lock"]:
+                            fixed = _try_selector_repair(sess, history, theme)
+                        if fixed:
+                            reply, art = fixed
+                            if art:
+                                emit_sse("artifact", art)
+                            emit_sse("content", {"delta": reply})
+                            history.append(dict(role="assistant", content=reply, turn_id=turn_id,
+                                                round=round_idx, display_kind="final"))
+                            completed_naturally = True
+                            final_status = stop_reason = "completed"
+                            delivery_status = "complete"
+                            break
+                    last_repair_rev = sess.get("netlist_rev")
             if (round_idx == 1 and reasoning_effort == "auto" and not turn_attachments
                     and len(history) == 1 and not had_draft_at_turn_start and not sess.get("archived_messages")
                     and not sess.get("completed_boards") and not sess.get("session_failed_obligations")
@@ -19708,7 +19929,7 @@ def _run_agent_worker(
                 else:
                     api_effort = "low"
                     if compact_selector and not has_draft_now and round_stage == "plan":
-                        round_budget = 768 if round_idx == 1 else 1536
+                        round_budget = 2048
             else:
                 round_stage = reasoning_effort
                 round_budget = REASONING_BUDGET_MAP.get(reasoning_effort)
@@ -21500,6 +21721,10 @@ def _run_agent_worker(
                     and (sess["draft_netlist"].get("components") or [])
                 )
                 created_draft_now = (not had_draft_before_tc) and has_draft_after_tc
+                if (compact_selector and created_draft_now and tc_name == "build_seq_module"
+                        and tc_args.get("kind") == "counter_lut" and llm_res.get("applied")
+                        and llm_res.get("columns") and llm_res.get("rows") == selector_source[1]):
+                    selector_commit = (sess["netlist_rev"], llm_res)
                 if (tc_name == "archive_subboard" and llm_res.get("ok")) or (tc_name in ("patch_netlist", "import_structural_verilog", "synthesize_comb", "build_seq_module") and llm_res.get("applied")) or (
                     tc_name == "simulate_netlist" and (ui_meta.get("netlist_changed") or created_draft_now)
                 ):

@@ -28,6 +28,8 @@ try {
         --hidden-import "simulator" `
         --hidden-import "logic_verifier" `
         --hidden-import "comb_synth" `
+        --hidden-import "msi_synth" `
+        --hidden-import "selector_synth" `
         --hidden-import "seq_synth" `
         --hidden-import "netlist_analysis" `
         --hidden-import "structural_verilog" `

@@ -4666,6 +4666,18 @@ class TestReviewRegressions(unittest.TestCase):
         return io.BytesIO((''.join('data: '+line+'\n\n' for line in lines)+'data: [DONE]\n\n').encode())
 
     @patch.object(app, "_get_model_name", return_value="offline")
+    def test_scoped_selector_menu(self, _model):
+        for ctx, narrow in (({"selector_plan": True}, True), ({"selector_plan": True, "steer_order": [1]}, False),
+                            ({"selector_plan": False}, False)):
+            ctx["state_lock"] = threading.Lock()
+            with patch.object(app.NO_PROXY_OPENER, "open", return_value=self.response({"content": "ok"})) as opened:
+                app._stream_strata_completion([], "low", lambda *_: None, run_ctx=ctx)
+            tools = json.loads(opened.call_args.args[0].data)["tools"]
+            self.assertEqual(len(tools) == 1, narrow)
+            seq = next(t["function"] for t in tools if t["function"]["name"] == "build_seq_module")
+            self.assertEqual("rows" not in seq["parameters"]["properties"], narrow)
+
+    @patch.object(app, "_get_model_name", return_value="offline")
     def test_stream_guard_and_tool_argument_separation(self, _model):
         call = {"index": 0, "id": "abc", "function": {"name": "lookup_chip",
                 "arguments": json.dumps({"query": self.cycle * 10}, ensure_ascii=False)}}
@@ -16551,10 +16563,10 @@ class TestDiscreteBoards(unittest.TestCase):
             self.assertFalse(r.get("ok"), r)
             self.assertFalse(self.s.get("draft_netlist"))
 
-        # 2) Schema exposes ONLY the 3 general CAD modules
+        # 2) Only general CAD modules, no discrete whole-board shortcuts.
         bsm_tool = next(t for t in prompts.TOOLS if t["function"]["name"] == "build_seq_module")
         kind_enum = bsm_tool["function"]["parameters"]["properties"]["kind"]["enum"]
-        self.assertEqual(set(kind_enum), {"counter_stage", "display_driver", "frequency_divider"})
+        self.assertEqual(set(kind_enum), {"counter_stage", "display_driver", "frequency_divider", "counter_lut"})
         self.assertNotIn("next_simulation", prompts.get_system_prompt())
 
         # 3) frequency_divider still works as a general parameterized module, with NO spoon-fed next_simulation
@@ -18812,6 +18824,71 @@ class TestDeliveryRegression(unittest.TestCase):
         state, _, reply = app._try_sop_design(s, text, "light")
         self.assertIn("SPEC_PASS", reply)
         self.assertTrue(state["artifacts"]["svg"])
+
+
+class TestCounterLookup(unittest.TestCase):
+    def setUp(self):
+        self.s = app._new_session_fields()
+        self.text = "采用74HC161和数据选择器设计序列发生器：当k=1时输出序列1001；当k=0时输出序列0011。"
+        self.s["initial_user_request"] = self.text
+        app._sync_task_checklist(self.s, self.text)
+
+    def build(self, **opts):
+        return app._execute_tool("build_seq_module", dict(kind="counter_lut", **opts), self.s)[0]
+
+    def test_columns_and_stimulus(self):
+        res = self.build(control="K")
+        self.assertTrue(res["applied"], res)
+        self.assertEqual(res["columns"], ["k", "GND", "CTRL_INV", "VCC"])
+        self.assertEqual(res["components"], ["74HC161", "74HC153", "74HC04"])
+        self.assertEqual(self.s["last_sim"]["sequences"]["Y"], "0011"*4 + "1001"*4)
+        self.assertEqual(self.s["spec_validated_rev"], self.s["netlist_rev"])
+        self.assertFalse(self.build()["ok"])
+
+    def test_atomic_rejection(self):
+        for kw in (dict(selector="74HC151"), dict(rows=["0000","1111"]), dict(output="CLK"), dict(control="j")):
+            self.assertFalse(self.build(**kw)["ok"])
+        self.assertFalse(self.build(apply=False)["applied"])
+        self.s["inventory_overrides"] = {"74HC04": 0}
+        self.assertFalse(self.build()["ok"])
+        self.assertEqual(self.s["netlist_rev"], 0)
+        self.assertIsNone(self.s["draft_netlist"])
+
+    def test_only_exact_source(self):
+        import selector_synth
+        for task in (self.text + "保留原电路", self.text.replace("k=0", "j=0"),
+                     self.text.replace("1001", "10010101"), self.text.replace("k=0", "k=1")):
+            self.assertIsNone(selector_synth.task_table(task))
+        self.s["initial_user_request"] = ""
+        self.s["task_requirements"] = {}
+        res = self.build(selector="74HC151", control="z", rows=["00011100","11100001"])
+        self.assertTrue(res["applied"], res)
+        self.assertEqual(self.s["last_sim"]["sequences"]["Y"], "00011100"*2+"11100001"*2)
+
+    def test_recovery_and_rollback(self):
+        import selector_synth
+        bad, _ = selector_synth.make_patch(["1010","0001"], "k", "Y", "74HC153")
+        for item, expected in zip(bad["assertions"], ["0011", "1001"]):
+            item["expected"] = expected
+        app._execute_tool("patch_netlist", bad, self.s)
+        self.assertTrue(self.s["session_failed_obligations"])
+        msgs = [dict(role="user", content=self.text)]
+        for v in range(3):
+            self.assertFalse(app._stalled_draft_hint(self.s, msgs))
+            msgs.append(dict(role="tool", name="verify_logic", content=json.dumps({"value":v})))
+        self.assertTrue(app._stalled_draft_hint(self.s, msgs))
+        self.assertIsNone(app._try_selector_repair(self.s, msgs+[dict(role="user", content="不要改")], "light"))
+        original = copy.deepcopy(self.s["draft_netlist"])
+        self.s["inventory_overrides"] = {"74HC153":0}
+        self.assertIsNone(app._try_selector_repair(self.s, msgs, "light"))
+        self.assertEqual(self.s["draft_netlist"], original)
+        self.s["inventory_overrides"] = {}
+        reply, art = app._try_selector_repair(self.s, msgs, "light")
+        self.assertIn("SPEC_PASS", reply)
+        self.assertIn("74HC04", reply)
+        self.assertTrue(art["svg"])
+        self.assertFalse(self.s["session_failed_obligations"])
+        self.assertTrue(self.s["draft_checkpoints"])
 
 
 class TestDesktopTLSStartup(unittest.TestCase):
