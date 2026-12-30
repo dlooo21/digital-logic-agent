@@ -232,41 +232,33 @@ class _InterruptibleHTTPHandler(urllib.request.HTTPHandler):
 
 
 class _InterruptibleHTTPSHandler(urllib.request.HTTPSHandler):
+    def __init__(self):
+        # HTTPSHandler.__init__ itself eagerly constructs a context on Python 3.12.
+        # Keep the inherited HTTPS request preprocessing but defer TLS to https_open.
+        urllib.request.AbstractHTTPHandler.__init__(self)
+
     def https_open(self, req: urllib.request.Request):
-        return self.do_open(_InterruptibleHTTPSConnection, req)
+        try:
+            context = _safe_ssl_context()
+        except (OSError, ValueError) as exc:
+            raise urllib.error.URLError(f"HTTPS initialization failed: {exc}") from exc
+        return self.do_open(_InterruptibleHTTPSConnection, req, context=context)
 
 
 def _safe_ssl_context():
-    """Build a TLS client SSLContext safely even in frozen PyInstaller bundles with stale SSL_CERT_FILE env."""
+    """Use the platform trust store. Propagate errors to the requesting operation."""
     import ssl
-    for env_k in ("SSL_CERT_FILE", "SSL_CERT_DIR"):
-        v = os.environ.get(env_k)
-        if v and not os.path.exists(v):
-            os.environ.pop(env_k, None)
-    try:
-        return ssl.create_default_context()
-    except Exception:
-        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-        ctx.check_hostname = True
-        ctx.verify_mode = ssl.CERT_REQUIRED
-        try:
-            ctx.load_default_certs()
-        except Exception:
-            pass
-        return ctx
-
-
-_SAFE_SSL_CTX = _safe_ssl_context()
+    return ssl.create_default_context()
 
 # Always bypass system proxy for local loopback LLM requests; allow optional proxy for external cloud endpoints.
 NO_PROXY_OPENER = urllib.request.build_opener(
     urllib.request.ProxyHandler({}),
     _InterruptibleHTTPHandler(),
-    _InterruptibleHTTPSHandler(context=_SAFE_SSL_CTX),
+    _InterruptibleHTTPSHandler(),
 )
 PROXY_OPENER = urllib.request.build_opener(
     _InterruptibleHTTPHandler(),
-    _InterruptibleHTTPSHandler(context=_SAFE_SSL_CTX),
+    _InterruptibleHTTPSHandler(),
 )
 
 DEFAULT_STRATA_URL = "http://127.0.0.1:8080"
@@ -334,6 +326,7 @@ _CORE_CODE_FILES: tuple[str, ...] = (
     "simulator.py",
     "logic_verifier.py",
     "comb_synth.py",
+    "msi_synth.py",
     "chips.py",
     "prompts.py",
     "svg_renderer.py",
@@ -4518,6 +4511,8 @@ def _evaluate_requirement_states(
                     for outs_u, vecs_u, _cyc_v, wi_norm_v in passed_vec_seqs:
                         if wi_norm_v:
                             continue
+                        if _cyc_v:
+                            vecs_u = _import_logic_verifier().canonical_state_cycle(vecs_u)
                         nv = _normalize_counter_vector_to_msb_first(draft, sim, outs_u, vecs_u, weights_info=weights_info)
                         if nv is not None:
                             ck = (weights_info.get("chains") or {}).get(nv[1], {}).get("kind", "")
@@ -4525,6 +4520,8 @@ def _evaluate_requirement_states(
                         elif not weights_info.get("has_counter_topology"):
                             norm_cands.append((vecs_u, ""))
                     for ss_l, _ss_cyc in passed_state_seqs:
+                        if _ss_cyc:
+                            ss_l = _import_logic_verifier().canonical_state_cycle(ss_l)
                         ns = _normalize_state_seq_to_msb_first(draft, sim, ss_l, weights_info=weights_info)
                         if ns is not None:
                             ck = (weights_info.get("chains") or {}).get(ns[1], {}).get("kind", "")
@@ -5130,6 +5127,8 @@ def _canonical_assertion_sig(raw_a: dict[str, Any]) -> str:
         if isinstance(norm_s.get("expected"), list):
             norm_s["expected"] = [str(x).strip().upper() for x in norm_s["expected"]]
         norm_s["cycle"] = bool(norm_s.get("cycle", True))
+        if norm_s["cycle"] and isinstance(norm_s.get("expected"), list):
+            norm_s["expected"] = _import_logic_verifier().canonical_state_cycle(norm_s["expected"])
         return json.dumps(norm_s, sort_keys=True, ensure_ascii=False)
     if atype == "output_vector_sequence":
         lv_mod = _import_logic_verifier()
@@ -5204,6 +5203,8 @@ def _normalize_session_obligations(
             if can_sig in seen_ob_by_sig:
                 prev = seen_ob_by_sig[can_sig]
                 prev["min_cycles"] = max(int(prev.get("min_cycles") or 0), int(ob.get("min_cycles") or 0))
+                if isinstance(ob.get("first_failure_tick"), int):
+                    prev["first_failure_tick"] = max(int(prev.get("first_failure_tick") or 0), ob["first_failure_tick"])
                 if int(ob.get("observed_period") or 0) > int(prev.get("observed_period") or 0):
                     prev["observed_period"] = int(ob["observed_period"])
                 continue
@@ -5460,6 +5461,12 @@ def _format_blocking_obligations(obligations: list[dict[str, Any]]) -> list[dict
         for k in ("output", "expected", "when_inputs", "reg", "min", "max", "source", "target", "displays"):
             if k in a and a[k] is not None:
                 item[k] = a[k]
+        for key in ("min_cycles", "reset_cycles", "first_failure_tick", "failed_run_inputs_list", "failed_run_inputs"):
+            if ob.get(key) is not None:
+                item[key] = ob[key]
+        if a.get("type") == "state_sequence" and a.get("cycle", True) and isinstance(a.get("expected"), list):
+            item["expected"] = json.loads(_canonical_assertion_sig(a))["expected"]
+            item["cycle"] = True
         if ob.get("rev") is not None:
             item["from_rev"] = ob.get("rev")
         out.append(item)
@@ -7915,6 +7922,35 @@ def _build_unverified_fix_hint(unverified_items: list[dict[str, Any]], *, board_
     else:
         tips.append("当前工作板非空，请优先用 patch_netlist 原地修复（不要直接调用要求空板的 build_seq_module，以免报 BOARD_NOT_EMPTY）。")
     return "；".join(tips)
+
+
+def _project_archived_card(sess, display):
+    """Backfill the last completed archival turn in the UI only, never in model history."""
+    boards = sess.get("completed_boards") or []
+    if not boards or (sess.get("draft_netlist") or {}).get("components"):
+        return
+    for i in range(len(display) - 1, -1, -1):
+        row = display[i]
+        if row.get("role") != "assistant" or row.get("display_kind") != "final":
+            continue
+        body = row.get("content")
+        if not isinstance(body, str) or "【系统自动核验事实卡" in body:
+            return
+        for earlier in reversed(display[:i]):
+            if earlier.get("role") == "user" or earlier.get("display_kind") == "final":
+                return
+            if earlier.get("role") == "tool" and earlier.get("name") == "archive_subboard":
+                try:
+                    event = json.loads(earlier.get("content", ""))
+                except (ValueError, TypeError):
+                    continue
+                last = boards[-1]
+                if (isinstance(event, dict) and event.get("ok") and event.get("board_id")
+                        and event["board_id"] == last.get("board_id") and event.get("title") == last.get("title")):
+                    card = _build_deterministic_delivery_fact_card(sess)
+                    display[i] = {**row, "content": body.rstrip() + "\n\n" + card}
+                    return
+        return
 
 
 def _build_deterministic_delivery_fact_card(sess: dict[str, Any]) -> str:
@@ -10376,6 +10412,19 @@ def _execute_tool(
     if name == "list_lab_templates":
         all_tpls = prompts.get_all_lab_templates()
         tid = str(arguments.get("template_id") or "").strip()
+        task = str(sess.get("initial_user_request") or "")
+        for message in reversed(sess.get("messages") or []):
+            if message.get("role") == "user" and not message.get("kind") and isinstance(message.get("content"), str):
+                task = message["content"]
+                break
+        title = re.search(r"请按「([^」]+)」的规范设计电路并完成仿真与出图", task)
+        if title:
+            exact = [tpl for tpl in all_tpls if tpl.get("name") == title[1]]
+            if len(exact) == 1:
+                tid = str(exact[0]["id"])
+            else:
+                return ({"ok": False, "code": "TEMPLATE_NOT_UNIQUE", "error": "题名未唯一匹配。按用户提供的题干设计，不猜测模板编号。"},
+                        None, {"ok": False, "progress": False, "summary": "使用用户题干"})
         if tid:
             found_tpl = next((t for t in all_tpls if str(t.get("id") or "").lower() == tid.lower()), None)
             if found_tpl is None:
@@ -11823,7 +11872,7 @@ def _execute_tool(
                         "conflict_nets": after_cnets,
                         "erc_errors": _group_erc_errors(after_raw_gate)[:12],
                         "allowed_actions": ["move_pins", "drive", "disconnect", "tie_pins"],
-                        "hint": "请根据 conflicts 修正后重试：改接已有引脚用 move_pins，同一输出扇出用 drive/connect_bus，勿短接推挽输出或错接电源极性。",
+                        "hint": "本次全部未提交，逐项修完 erc_errors 后重交完整补丁。输出名只在 add_outputs 引用 net，不能当节点。悬空 CLK 需连时钟源。改接已有引脚用 move_pins，同一输出扇出用 drive/connect_bus，勿短接推挽输出或错接电源极性。",
                     },
                     None,
                     {
@@ -14320,6 +14369,7 @@ def _snapshot_session(sess: dict[str, Any], *, mutate_seq: bool = True) -> dict[
     display_messages = _display_messages_from_session(
         {"archived_messages": archived_messages, "messages": messages}
     )
+    _project_archived_card(sess, display_messages)
     artifacts = copy.deepcopy(_public_artifacts(sess.get("artifacts")))
     return {
         "id": str(sess.get("id") or "default"),
@@ -15009,6 +15059,24 @@ def _sanitize_messages_for_llm(
     return out
 
 
+def _compact_selector_task(text):
+    """Small control tables need column factoring, not a separate mux per row."""
+    if not isinstance(text, str) or len(text) > 480 or not re.search(r"选择器|MUX|74HC15[13]", text, re.I):
+        return False
+    words = re.findall(r"(?<!\d)[01]{2,16}(?!\d)", text)
+    return len(words) == 2 and len(words[0]) == len(words[1]) and len(words[0]) in (2, 4, 8, 16)
+
+
+def _template_request(text):
+    """A supplied task statement is authoritative. Only browse templates on request."""
+    if not isinstance(text, str):
+        return False
+    if re.search(r"请按「[^」]+」的规范设计电路并完成仿真与出图[：:]\s*\S", text):
+        return False
+    return bool(re.search(r"(模板|题库|示例|实验规范|实验[一二三四五六七八九\d]+|\bexp\d+\b)", text, re.I)
+                and (len(text.strip()) <= 44 or re.search(r"查阅|查询|列出|查看|浏览|对照|比较模板", text)))
+
+
 def _stream_strata_completion(
     messages: list[dict[str, Any]],
     reasoning_effort: str,
@@ -15045,7 +15113,13 @@ def _stream_strata_completion(
         "max_tokens": int(max_tokens),
     }
     if use_tools:
-        payload["tools"] = prompts.TOOLS
+        user_task = str((sess or {}).get("initial_user_request") or "")
+        for msg in reversed(messages):
+            if msg.get("role") == "user" and isinstance(msg.get("content"), str):
+                user_task = msg["content"]
+                break
+        payload["tools"] = [t for t in prompts.TOOLS if t["function"]["name"] != "list_lab_templates"
+                            or _template_request(user_task)]
         payload["tool_choice"] = "auto"
     # Qwen4 has no native 'medium' effort (Strata maps medium -> high); normalize medium -> low defensively.
     eff_clean = "low" if reasoning_effort == "medium" else reasoning_effort
@@ -15666,7 +15740,7 @@ def _build_deterministic_pause_message(
         erc = arts.get("erc") if isinstance(arts.get("erc"), dict) else {}
         unres = list(sess.get("session_failed_obligations") or [])
         tier = _get_validation_tier(sess, draft)
-        fact_card = _build_deterministic_delivery_fact_card(sess) if (include_fact_card and cur_rev > 0) else ""
+        fact_card = _build_deterministic_delivery_fact_card(sess) if include_fact_card else ""
     if cur_rev > 0 and isinstance(draft, dict):
         comps = draft.get("components") or []
         nets = draft.get("nets") or []
@@ -18266,6 +18340,48 @@ def _serialize_run_summary(run: dict[str, Any]) -> dict[str, Any]:
         }
 
 
+def _try_sop_design(sess, text, theme):
+    """Stage local synthesis in isolation. Publish only a fully verified batch."""
+    import msi_synth
+    plans = msi_synth.parse_request(text)
+    if not plans:
+        return None
+    trial = _new_session_fields()
+    for key in ("initial_user_request", "full_requirement_text", "inventory_overrides", "task_epoch",
+                "task_requirements", "task_checklist", "board_epoch"):
+        if key in sess:
+            trial[key] = copy.deepcopy(sess[key])
+    _sync_task_checklist(trial)
+    tasks = _get_session_subtasks(trial)
+    if len(plans) > 1 and len(tasks) != len(plans):
+        return None
+    events, parts = [], ["本地组合逻辑综合完成。每个输出均已对照原式验证全部 8 种输入。"]
+    for i, (net, assertions, summary) in enumerate(plans):
+        actions = [("simulate_netlist", dict(netlist=net, assertions=assertions)), ("render_schematic", {})]
+        if len(plans) > 1:
+            actions.append(("archive_subboard", dict(title=net["title"], subtask_id=tasks[i]["id"])))
+        for name, args in actions:
+            res, art, meta = _execute_tool(name, args, trial, theme, enforce_inventory=True)
+            if not res.get("ok"):
+                return None
+            if name == "simulate_netlist" and (res.get("spec_check") or {}).get("status") != "SPEC_PASS":
+                return None
+            if meta.get("board_archived"):
+                events.append(("board_archived", meta["board_archived"]))
+            if art:
+                events.append(("artifact", art))
+        parts.append("**" + net["title"] + "**\n\n" + summary)
+    _sync_task_checklist(trial)
+    if not _evaluate_delivery_gate(trial, mode="final")["delivery_complete"]:
+        return None
+    parts.append(_build_deterministic_delivery_fact_card(trial))
+    keep = ("completed_boards", "board_epoch", "task_checklist", "task_requirements", "active_subtask_id",
+            "draft_netlist", "netlist_rev", "netlist_key", "validated_rev", "spec_validated_rev",
+            "validated_sim", "validated_sim_key", "validated_sim_meta", "last_sim", "last_sim_meta",
+            "artifacts", "rendered_rev", "sim_evidence_epoch", "draft_checkpoints", "best_known_checkpoint")
+    return {k: trial[k] for k in keep if k in trial}, events, "\n\n".join(parts)
+
+
 def _launch_background_run(
     *,
     sess: dict[str, Any],
@@ -18628,6 +18744,20 @@ def _run_agent_worker(
             session_overrides=active_sess_ov,
             harness_profile=active_harness_profile,
         )
+        compact_selector = reasoning_effort == "auto" and not turn_attachments and _compact_selector_task(user_message)
+        if is_pure_continue_msg and sess.get("session_failed_obligations"):
+            pending = _format_blocking_obligations(sess["session_failed_obligations"])
+            frozen_sys_prompt += (
+                "\n继续当前草稿。先按原条件重做完整验收，保留已通过的断言。min_cycles 为运行拍数下限，"
+                "复位拍另计。循环状态等价允许换起点和整数圈重复，不要反复改变起点。历史复验条件\n"
+                + json.dumps(pending, ensure_ascii=False)[:2500]
+            )
+        if compact_selector:
+            frozen_sys_prompt += (
+                "\n短控制表先按列合并。用计数地址选择列，控制量保留为数据变量，按两种控制条件逐列化简，"
+                "相同信号共用一个驱动。不要为每行重复搭一套选择器。74HC151 每片只有 A 单元，禁止并联推挽输出。"
+                "先一次查齐芯片，再提交完整网表，按两种控制条件分别核验，保持原题位序。"
+            )
         sys_prompt_fp = hashlib.sha256(frozen_sys_prompt.encode("utf-8")).hexdigest()[:12]
 
         completed_naturally = False
@@ -19371,6 +19501,26 @@ def _run_agent_worker(
                 break
             _consume_steer_queue()
             round_t0 = time.monotonic()
+            if (round_idx == 1 and reasoning_effort == "auto" and not turn_attachments
+                    and len(history) == 1 and not had_draft_at_turn_start and not sess.get("archived_messages")
+                    and not sess.get("completed_boards") and not sess.get("session_failed_obligations")
+                    and not sess.get("netlist_rev") and not run.get("steer_order")):
+                try:
+                    batch = _try_sop_design(sess, user_message, theme)
+                except Exception:
+                    batch = None  # an unsupported mapping must never leave partial changes
+                if batch and not cancel_ev.is_set() and not run["interrupt_event"].is_set() and not run.get("steer_order"):
+                    changes, events, reply = batch
+                    with sess["lock"]:
+                        sess.update(changes)
+                    for event, payload in events:
+                        emit_sse(event, payload)
+                    emit_sse("content", {"delta": reply})
+                    history.append(dict(role="assistant", content=reply, turn_id=turn_id, round=1, display_kind="final"))
+                    completed_naturally = True
+                    final_status = stop_reason = "completed"
+                    delivery_status = "complete"
+                    break
 
             # Real-token + calibrated overhead baseline + non-assistant delta + hidden restored <think> overhang auto-compaction
             est_msg_tok = _estimate_messages_tokens(history)
@@ -19524,6 +19674,7 @@ def _run_agent_worker(
                     not has_draft_now
                     and cur_rev_auto == 0
                     and not initial_design_high_done
+                    and not compact_selector
                     and is_circuit_build_task
                     and not is_qa_only_msg
                     and initial_design_high_rounds < 2
@@ -19556,6 +19707,8 @@ def _run_agent_worker(
                     round_budget = 2048
                 else:
                     api_effort = "low"
+                    if compact_selector and not has_draft_now and round_stage == "plan":
+                        round_budget = 768 if round_idx == 1 else 1536
             else:
                 round_stage = reasoning_effort
                 round_budget = REASONING_BUDGET_MAP.get(reasoning_effort)
@@ -20741,7 +20894,7 @@ def _run_agent_worker(
                 )
                 # Append deterministic backend verification card whenever an engineering draft was touched/rendered
                 # so BOM package counts, validation tier, observable display status & reset evidence NEVER rely on LLM memory!
-                if draft_touched_this_turn and int(sess.get("netlist_rev", 0)) > 0 and "【系统自动核验事实卡" not in cleaned_text:
+                if draft_touched_this_turn and "【系统自动核验事实卡" not in cleaned_text:
                     with sess["lock"]:
                         _sync_task_checklist(sess)
                         fact_card = _build_deterministic_delivery_fact_card(sess)
@@ -21347,7 +21500,7 @@ def _run_agent_worker(
                     and (sess["draft_netlist"].get("components") or [])
                 )
                 created_draft_now = (not had_draft_before_tc) and has_draft_after_tc
-                if (tc_name in ("patch_netlist", "import_structural_verilog", "synthesize_comb", "build_seq_module") and llm_res.get("applied")) or (
+                if (tc_name == "archive_subboard" and llm_res.get("ok")) or (tc_name in ("patch_netlist", "import_structural_verilog", "synthesize_comb", "build_seq_module") and llm_res.get("applied")) or (
                     tc_name == "simulate_netlist" and (ui_meta.get("netlist_changed") or created_draft_now)
                 ):
                     draft_touched_this_turn = True
@@ -22248,7 +22401,7 @@ def _run_agent_worker(
                     wrap_text = ""
 
             if wrap_text:
-                if draft_touched_this_turn and int(sess.get("netlist_rev", 0)) > 0 and "【系统自动核验事实卡" not in wrap_text:
+                if draft_touched_this_turn and "【系统自动核验事实卡" not in wrap_text:
                     with sess["lock"]:
                         _sync_task_checklist(sess)
                         fc_pause = _build_deterministic_delivery_fact_card(sess)

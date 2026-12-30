@@ -40,7 +40,14 @@ try {
     if ($LASTEXITCODE -ne 0) {
         throw "PyInstaller failed with exit code $LASTEXITCODE"
     }
-    Write-Host "[OK] Built Windows desktop app under $RepoRoot\dist\DigitalLogicAgent"
+    $exe = if ($OneFile) { "$RepoRoot\dist\DigitalLogicAgent.exe" } else { "$RepoRoot\dist\DigitalLogicAgent\DigitalLogicAgent.exe" }
+    $check = Start-Process -FilePath $exe -ArgumentList '--check-runtime' -WindowStyle Hidden -PassThru
+    if (-not $check.WaitForExit(60000)) {
+        if (-not $check.HasExited -and $check.Path -eq $exe) { Stop-Process -InputObject $check }
+        throw "Desktop runtime check timed out"
+    }
+    if ($check.ExitCode -ne 0) { throw "Desktop runtime check failed (TLS, webview or assets): $($check.ExitCode)" }
+    Write-Host "[OK] Built and checked $exe"
 } finally {
     Pop-Location
 }

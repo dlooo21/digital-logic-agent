@@ -78,8 +78,11 @@ ALLOWED_WIN_PYD_PATTERNS = (
 ALLOWED_WIN_DLL_EXACT = frozenset({
     "_internal/clr_loader/ffi/dlls/amd64/ClrLoader.dll",
     "_internal/clr_loader/ffi/dlls/x86/ClrLoader.dll",
+    # Windows CPython distributions ship either spelling for OpenSSL 3.
+    "_internal/libcrypto-3.dll",
     "_internal/libcrypto-3-x64.dll",
     "_internal/libffi-8.dll",
+    "_internal/libssl-3.dll",
     "_internal/libssl-3-x64.dll",
     "_internal/python3.dll",
     "_internal/python312.dll",

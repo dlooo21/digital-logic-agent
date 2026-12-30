@@ -17622,6 +17622,8 @@ class TestRound27AcceptanceSemantics(unittest.TestCase):
             (clean_dir / "_internal" / "pythonnet" / "runtime").mkdir(parents=True)
             (clean_dir / "DigitalLogicAgent.exe").write_bytes(b"MZ")
             (clean_dir / "_internal" / "python312.dll").write_bytes(b"MZ")
+            for dll in ("libcrypto-3.dll", "libssl-3.dll", "libcrypto-3-x64.dll", "libssl-3-x64.dll"):
+                (clean_dir / "_internal" / dll).write_bytes(b"MZ")
             (clean_dir / "_internal" / "pythonnet" / "runtime" / "Python.Runtime.dll").write_bytes(b"MZ")
             self.assertEqual(aud.audit_directory(clean_dir, "windows"), [])
             # Nested private/GPL files & stray binaries MUST be caught!
@@ -18720,6 +18722,108 @@ class TestSvgRoutingSwitchAndFactCardUI(unittest.TestCase):
         defined_vars = set(re.findall(r"(--[a-zA-Z0-9_-]+)\s*:", css))
         used_vars = set(re.findall(r"var\(\s*(--[a-zA-Z0-9_-]+)", css))
         self.assertEqual(sorted(used_vars - defined_vars), [], "Undefined CSS custom properties found")
+
+
+class TestDeliveryRegression(unittest.TestCase):
+    def test_state_cycle_dedup_and_strict_order(self):
+        import logic_verifier as lv
+        base = ["00", "01", "10", "11"]
+        rot = base[1:] + base[:1]
+        self.assertTrue(lv._is_cyclic_equal(base, rot * 2))
+        for wrong in (base[::-1], base + base[:1], [], ["00"]):
+            self.assertFalse(lv._is_cyclic_equal(base, wrong))
+        def assertion(seq, cyclic=True):
+            return dict(type="state_sequence", expected=seq, cycle=cyclic)
+        self.assertNotEqual(app._canonical_assertion_sig(assertion(base, False)),
+                            app._canonical_assertion_sig(assertion(rot, False)))
+        obs, _ = app._normalize_session_obligations([
+            dict(assertion=assertion(base), min_cycles=16, first_failure_tick=3),
+            dict(assertion=assertion(rot*2), min_cycles=8, first_failure_tick=6)], {})
+        self.assertEqual(len(obs), 1)
+        self.assertEqual(app._format_blocking_obligations(obs)[0]["min_cycles"], 16)
+        self.assertEqual(obs[0]["first_failure_tick"], 6)
+
+    def test_template_routing(self):
+        task = "请按「示例四：中规模组合功能器件应用」的规范设计电路并完成仿真与出图：题干"
+        self.assertFalse(app._template_request(task))
+        self.assertTrue(app._template_request("查看实验七的模板"))
+        res, _, _ = app._execute_tool("list_lab_templates", {"template_id": "exp7"}, dict(initial_user_request=task))
+        self.assertEqual(res["template"]["id"], "exp4")
+
+    def test_archived_card_bound_to_last_board(self):
+        board = dict(board_id="b", title="gate", tier="SPEC_PASS")
+        s = dict(completed_boards=[board])
+        msg = dict(role="assistant", display_kind="final", content="done")
+        tool = dict(role="tool", name="archive_subboard", content=json.dumps(dict(ok=True, **board)))
+        rows = [tool, msg]
+        app._project_archived_card(s, rows)
+        app._project_archived_card(s, rows)
+        self.assertEqual(rows[-1]["content"].count("【系统自动核验事实卡"), 1)
+        self.assertEqual(msg["content"], "done")
+        rows = [tool, dict(role="user"), msg]
+        app._project_archived_card(s, rows)
+        self.assertEqual(rows[-1]["content"], "done")
+
+    def test_local_sop_delivery_and_fallback(self):
+        import msi_synth
+        text = next(t for t in app.prompts.get_all_lab_templates() if t["id"] == "exp4")["summary"]
+        self.assertFalse(msi_synth.parse_request(text + " 只分析，不要出图"))
+        self.assertFalse(msi_synth.parse_request("采用74HC138实现组合函数Z=ABC+"))
+        s = app._new_session_fields()
+        s["initial_user_request"] = text
+        app._sync_task_checklist(s, text)
+        state, events, reply = app._try_sop_design(s, text, "light")
+        self.assertFalse(s["completed_boards"])
+        boards = state["completed_boards"]
+        self.assertEqual([b["tier"] for b in boards], ["SPEC_PASS"] * 2)
+        self.assertIn("已完成 2/2", reply)
+        kinds = [c["chip"] for c in boards[0]["netlist"]["components"]]
+        self.assertEqual([kinds.count(k) for k in ("SW", "RES", "LED")], [3, 2, 2])
+        for b in boards:
+            self.assertFalse(TestSvgRoutingSwitchAndFactCardUI._find_dangling_endpoints(b["netlist"]))
+            for field in ("svg", "svg_dark"):
+                ET.fromstring(b[field])
+        s["inventory_overrides"] = {"74HC138": 0}
+        self.assertIsNone(app._try_sop_design(s, text, "light"))
+
+    def test_other_minterms(self):
+        text = "用74HC153实现组合函数Z=X'Y'W+X'YW+XY'W+XYW"
+        s = app._new_session_fields()
+        s["initial_user_request"] = text
+        app._sync_task_checklist(s, text)
+        state, _, reply = app._try_sop_design(s, text, "light")
+        self.assertIn("SPEC_PASS", reply)
+        self.assertTrue(state["artifacts"]["svg"])
+
+
+class TestDesktopTLSStartup(unittest.TestCase):
+    def test_offline_startup_and_local_http_do_not_build_tls_context(self):
+        import ssl
+        import urllib.request
+        from unittest.mock import patch
+        with patch.object(ssl, "create_default_context", side_effect=FileNotFoundError("missing TLS runtime")) as create:
+            local = app._InterruptibleHTTPHandler()
+            handler = app._InterruptibleHTTPSHandler()
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), local, handler)
+            with patch.object(local, "do_open", return_value=None) as connect:
+                local.http_open(urllib.request.Request("http://127.0.0.1/"))
+                connect.assert_called_once()
+            create.assert_not_called()
+            with patch.object(handler, "do_open") as connect:
+                with self.assertRaises(urllib.error.URLError):
+                    opener.open("https://example.invalid/")
+                connect.assert_not_called()
+
+    def test_https_connection_receives_verified_context(self):
+        import ssl
+        import urllib.request
+        from unittest.mock import patch
+        handler = app._InterruptibleHTTPSHandler()
+        with patch.object(handler, "do_open") as connect:
+            handler.https_open(urllib.request.Request("https://example.invalid/"))
+            ctx = connect.call_args.kwargs["context"]
+            self.assertTrue(ctx.check_hostname)
+            self.assertEqual(ctx.verify_mode, ssl.CERT_REQUIRED)
 
 
 if __name__ == "__main__":

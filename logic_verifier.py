@@ -1256,14 +1256,38 @@ def _parse_bits_int(val: Any) -> int | None:
     return None
 
 
+def canonical_state_cycle(states: list[str]) -> list[str]:
+    """Primitive word and least rotation. Never trim a partial lap or reverse a cycle."""
+    n = len(states)
+    if n < 2:
+        return states[:]
+    prefix = [0] * n
+    for i in range(1, n):
+        j = prefix[i - 1]
+        while j and states[i] != states[j]:
+            j = prefix[j - 1]
+        prefix[i] = j + int(states[i] == states[j])
+    p = n - prefix[-1]
+    if n % p:
+        p = n
+    doubled = states[:p] * 2
+    i, j, k = 0, 1, 0
+    while i < p and j < p and k < p:
+        a, b = doubled[i + k], doubled[j + k]
+        if a == b:
+            k += 1
+            continue
+        if a > b:
+            i = max(i + k + 1, j + 1)
+        else:
+            j = max(j + k + 1, i + 1)
+        k = 0
+    start = min(i, j)
+    return doubled[start:start + p]
+
+
 def _is_cyclic_equal(actual: list[str], expected: list[str]) -> bool:
-    if len(actual) != len(expected) or not expected:
-        return False
-    doubled = actual + actual
-    for i in range(len(actual)):
-        if doubled[i:i + len(expected)] == expected:
-            return True
-    return False
+    return bool(actual and expected and canonical_state_cycle(actual) == canonical_state_cycle(expected))
 
 
 def _lookup_key_ci(mapping: dict[str, Any], key: str) -> tuple[bool, Any]:

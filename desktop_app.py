@@ -514,6 +514,20 @@ def _wait_if_install_update_in_progress() -> None:
 
 
 def main() -> int:
+    if "--check-runtime" in sys.argv[1:]:
+        # Exercise the bundled interpreter without starting the server, model or GUI.
+        try:
+            import ssl
+            import webview
+            ctx = app._safe_ssl_context()
+            runtime_config._safe_https_opener()
+            if not ctx.check_hostname or ctx.verify_mode != ssl.CERT_REQUIRED:
+                return 2
+            if not app.WEB_INDEX.is_file() or not callable(webview.create_window):
+                return 3
+        except Exception:
+            return 1
+        return 0
     _wait_if_install_update_in_progress()
     auth_token = secrets.token_urlsafe(24)
     server, port = _start_backend_server(auth_token)

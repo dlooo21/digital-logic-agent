@@ -3025,10 +3025,12 @@
     const cleanMeta = String(rawMeta || "").replace(/^\s*[·•]\s*/, "").trim();
     const lines = String(rawBullets || "").split("\n").filter((l) => l.trim());
     const fullText = cleanMeta + "\n" + lines.join("\n");
-    let tone = "is-pass";
-    if (/SPEC_FAIL|直接矛盾|ERC\s*未通过|未通过（|已阻断/.test(fullText)) {
+    const progress = fullText.match(/已完成\s*(\d+)\s*\/\s*(\d+)/);
+    let tone = /SPEC_PASS|REQUIREMENTS_VERIFIED/.test(fullText) ? "is-pass" : "is-warn";
+    if (/SPEC_FAIL|直接矛盾|ERC\s*未通过|已阻断/.test(fullText)) {
       tone = "is-fail";
-    } else if (/未完全验收|未验证的题目要求|SIM_ONLY|ERC_ONLY|UNVALIDATED|毛刺风险|处毛刺|请人工核对/.test(fullText)) {
+    } else if ((progress && Number(progress[1]) < Number(progress[2])) ||
+               /未通过|未完全验收|未验证的题目要求|SIM_ONLY|ERC_ONLY|UNVALIDATED|毛刺风险|处毛刺|请人工核对/.test(fullText)) {
       tone = "is-warn";
     }
     const fmtInline = (s) => escHtml(s)
@@ -3063,7 +3065,7 @@
 
   // Lightweight safe offline Markdown renderer
   function renderMarkdown(md) {
-    const src = String(md || "");
+    const src = String(md || "").replace(/\r\n?/g, "\n");
     const codeBlocks = [];
     const factCards = [];
     let text = src.replace(/```([a-zA-Z0-9_-]*)\n([\s\S]*?)```/g, (_, lang, code) => {
