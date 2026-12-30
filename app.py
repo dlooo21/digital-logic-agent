@@ -2471,6 +2471,7 @@ _MANDATORY_VERIFIABLE_REQ_KINDS = frozenset({
     "required_structure",
     "required_device",
     "forbidden_device",
+    "block_contract",
 })
 
 
@@ -2508,6 +2509,14 @@ def _extract_general_requirements(text: str) -> list[dict[str, Any]]:
     text_declares_chip_free = bool(_CHIP_FREE_CLAUSE_RE.search(body_joined))
     for cl in clauses:
         matched_in_clause = False
+        import design_blocks
+        block, _ = design_blocks.identify(cl)
+        if (not block and "74HC191" in cl and "计时器" in cl and "数码管" in cl
+                and re.search(r"00:00\s*[–—~-]\s*11:59", cl) and not _CHIP_FREE_CLAUSE_RE.search(cl)):
+            block = "timer"
+        if block in design_blocks.LABELS:
+            _add_item("block:" + block, "block_contract", design_blocks.LABELS[block], {"block": block}, cl)
+            matched_in_clause = True
         for m in _DEBOUNCE_RE.finditer(cl):
             _add_item("debounce", "debounce", "消抖动开关（置1/置0/保持/抗抖）", {}, cl)
             matched_in_clause = True
@@ -2842,6 +2851,8 @@ def _resolve_active_subtask(
     def _chip_score(s: dict[str, Any]) -> int:
         sc = 0
         kinds = {str(r.get("kind") or "") for r in (s.get("requirements") or []) if isinstance(r, dict)}
+        if "display_seg7" in kinds and any(c.get("chip") in ("SEG7_CC", "SEG7_CA") for c in comps):
+            sc += 6
         if has_led and ("lamp_count" in kinds or "shift_dir" in kinds or "lamp_pattern" in kinds):
             sc += 4
         if has_nand_latch and not has_led and "debounce" in kinds:
@@ -4920,6 +4931,20 @@ def _evaluate_requirement_states(
                 }
             elif sim_erc_ok:
                 is_ver = True
+        elif kind == "block_contract" and sim_erc_ok:
+            import design_blocks
+            block = params["block"]
+            roots = dict(adder=["SUM", "S", "Cout", "Co"], selectors=["M2", "M4"]).get(block)
+            active_ids, _ = _compute_active_output_cone(draft, roots)
+            chips_used = {c["chip"] for c in comps if c["id"] in active_ids}
+            required = {"timer": {"74HC191"}, "adder": {"74HC00", "74HC86"},
+                        "selectors": {"74HC125", "74HC126"}}[block]
+            problem = design_blocks.verify(block, draft)
+            if not problem and not required <= chips_used:
+                problem = "指定器件未参与输出：" + "、".join(sorted(required - chips_used))
+            is_ver = not problem
+            if problem:
+                contra_info = dict(id=rid, kind=kind, label=lbl, code="REQUIREMENT_CONTRADICTED", reason=problem)
         elif kind == "clause_text":
             is_ver = False
 
@@ -10423,7 +10448,8 @@ def _stalled_draft_hint(sess, history):
                 break
             if not isinstance(res, dict) or res.get("code") not in (
                     "NOOP_PATCH", "DUPLICATE_FAILED_CALL", "DUPLICATE_READ", "ELECTRICAL_CONFLICT_REJECTED",
-                    "DRIVER_CONFLICT", "PIN_CONFLICT_IN_PATCH", "COMBINATIONAL_FEEDBACK_OSCILLATION"):
+                    "DRIVER_CONFLICT", "PIN_CONFLICT_IN_PATCH", "COMBINATIONAL_FEEDBACK_OSCILLATION",
+                    "COMB_FEEDBACK_OSCILLATION", "ASSERTION_BINDING_ERROR"):
                 break
             if res.get("code") != "DUPLICATE_READ":
                 rejected.append(str(res.get("error") or res["code"])[:150])
@@ -10561,6 +10587,19 @@ def _execute_tool(
     enforce_inventory: bool = True,
 ) -> tuple[dict[str, Any], dict[str, Any] | None, dict[str, Any]]:
     """Execute one agent tool. Caller should hold sess['lock'] if mutating session."""
+    if name == "simulate_netlist" and isinstance(arguments.get("assertions"), str):
+        # Only repair a missing closing quote on a known type token. Never infer expressions or expected data.
+        raw = arguments["assertions"]
+        if len(raw) <= 65536:
+            fixed = re.sub(r'("type"\s*:\s*"truth_table_expr)(?=\s*})', r'\1"', raw)
+            try:
+                parsed = json.loads(fixed)
+            except (ValueError, RecursionError) as exc:
+                reason = f"assertions JSON 无效，位置 {getattr(exc, 'pos', '?')}，请重写为数组，检查引号和括号"
+                return dict(ok=False, simulated=False, code="ASSERTION_BINDING_ERROR", error=reason,
+                            hint="请传断言对象数组"), None, dict(ok=False, progress=False, summary=reason)
+            if isinstance(parsed, list) and parsed and all(isinstance(x, dict) for x in parsed):
+                arguments = dict(arguments, assertions=parsed)
     if name == "list_lab_templates":
         all_tpls = prompts.get_all_lab_templates()
         tid = str(arguments.get("template_id") or "").strip()
@@ -12825,6 +12864,22 @@ def _execute_tool(
         session_obligations, failed_asserts_map = _normalize_session_obligations(raw_session_obs, raw_failed_map)
         cur_sim_scope_id = _resolve_requirement_scope(sess, norm_netlist)["scope_id"]
         cur_sim_board_ep = max(0, _safe_int(sess.get("board_epoch"), 0))
+        # A split-off selector is still mandatory. Only its model-generated expression may
+        # move to the stronger, exhaustive dual-bus contract. Never waive a user assertion.
+        scoped_blocks = {r["id"]: st for st in _get_session_subtasks(sess)
+                         for r in st.get("requirements", []) if r.get("kind") == "block_contract"}
+        pending_mux = scoped_blocks.get("block:selectors")
+        if (pending_mux and not pending_mux.get("optional") and pending_mux.get("status") == "pending"
+                and cur_sim_scope_id == (scoped_blocks.get("block:adder") or {}).get("id")
+                and spec_check and spec_check.get("status") == "SPEC_PASS" and session_obligations
+                and {o["name"] for o in norm_netlist["outputs"]} in ({"SUM", "Cout"}, {"S", "Co"})):
+            import design_blocks
+            if not design_blocks.verify("adder", norm_netlist):
+                session_obligations = [
+                    ob for ob in session_obligations
+                    if not (ob.get("source") == "model" and ob.get("type") == "truth_table_expr"
+                            and (ob.get("assertion") or {}).get("output") in ("M2", "M4")
+                            and ob.get("elec_fp") != elec_fp)]
         previously_failed_spec = False
         weaker_assertion_blocked = False
         contract_drift: dict[str, Any] | None = None
@@ -13512,6 +13567,12 @@ def _execute_tool(
 
         req_contradiction_fail: dict[str, Any] | None = pre_contra_fail
 
+        if req_contradiction_fail and spec_check and spec_check.get("status") == "SPEC_PASS":
+            spec_check = copy.deepcopy(spec_check)
+            failure = dict(id="TASK", type="requirement", status="FAIL",
+                           reason="；".join(req_contradiction_fail["reasons"]))
+            spec_check["results"].append(failure)
+            spec_check.update(status="SPEC_FAIL", first_failure=failure, failed=1, total=spec_check["total"]+1)
         has_unresolved_obligations = bool(session_obligations)
         spec_ok = (
             (not previously_failed_spec)
@@ -16858,6 +16919,23 @@ class AgentHTTPHandler(BaseHTTPRequestHandler):
             raise ValueError("JSON body must be an object")
         return data
 
+    def _deny_request(self, payload, status):
+        # Closing a Windows socket with unread POST bytes may reset the connection
+        # before the client receives its 403. Never parse or dispatch rejected data.
+        self.close_connection = True
+        if self.command in ("POST", "PATCH", "DELETE") and not self.headers.get("Transfer-Encoding"):
+            previous = self.connection.gettimeout()
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+                if 0 < length <= 8192:
+                    self.connection.settimeout(0.25)
+                    self.rfile.read1(length)
+            except (OSError, ValueError):
+                pass
+            finally:
+                self.connection.settimeout(previous)
+        self._send_json(payload, status)
+
     def _check_auth(self, path: str) -> bool:
         """Enforce loopback Origin CSRF check and optional desktop per-launch session token on /api/*."""
         if not path.startswith("/api/"):
@@ -16869,15 +16947,15 @@ class AgentHTTPHandler(BaseHTTPRequestHandler):
             is_privileged = path.startswith("/api/desktop/") or path == "/api/updates/apply"
             if is_privileged:
                 if not origin:
-                    self._send_json({"ok": False, "error": "Missing Origin header on privileged desktop endpoint"}, HTTPStatus.FORBIDDEN)
+                    self._deny_request({"ok": False, "error": "Missing Origin header on privileged desktop endpoint"}, HTTPStatus.FORBIDDEN)
                     return False
                 orig_p = urlparse(origin)
                 srv_port = int(getattr(self.server, "server_port", 0) or 0)
                 if orig_p.scheme != "http" or not runtime_config.is_loopback_url(origin) or (srv_port and orig_p.port != srv_port):
-                    self._send_json({"ok": False, "error": "Forbidden cross-origin or cross-port desktop control request"}, HTTPStatus.FORBIDDEN)
+                    self._deny_request({"ok": False, "error": "Forbidden cross-origin or cross-port desktop control request"}, HTTPStatus.FORBIDDEN)
                     return False
             elif origin and not runtime_config.is_loopback_url(origin):
-                self._send_json({"ok": False, "error": "Forbidden cross-origin request"}, HTTPStatus.FORBIDDEN)
+                self._deny_request({"ok": False, "error": "Forbidden cross-origin request"}, HTTPStatus.FORBIDDEN)
                 return False
         if not _AUTH_TOKEN:
             return True
@@ -16896,7 +16974,7 @@ class AgentHTTPHandler(BaseHTTPRequestHandler):
             qs = parse_qs(urlparse(self.path).query or "")
             if (qs.get("token") or [""])[0] == _AUTH_TOKEN:
                 return True
-        self._send_json({"ok": False, "error": "Unauthorized local desktop session"}, HTTPStatus.UNAUTHORIZED)
+        self._deny_request({"ok": False, "error": "Unauthorized local desktop session"}, HTTPStatus.UNAUTHORIZED)
         return False
 
     def do_GET(self) -> None:  # noqa: N802
@@ -18513,8 +18591,11 @@ def _try_sop_design(sess, text, theme):
     """Stage local synthesis in isolation. Publish only a fully verified batch."""
     import msi_synth
     plans = msi_synth.parse_request(text)
-    if not plans:
+    import design_blocks
+    blocks = design_blocks.plans(text) if not plans else []
+    if not plans and not blocks:
         return None
+    plans = blocks or [(net, dict(assertions=checks), summary) for net, checks, summary in plans]
     trial = _new_session_fields()
     for key in ("initial_user_request", "full_requirement_text", "inventory_overrides", "task_epoch",
                 "task_requirements", "task_checklist", "board_epoch"):
@@ -18525,8 +18606,21 @@ def _try_sop_design(sess, text, theme):
     if len(plans) > 1 and len(tasks) != len(plans):
         return None
     events, parts = [], ["本地组合逻辑综合完成。每个输出均已对照原式验证全部 8 种输入。"]
-    for i, (net, assertions, summary) in enumerate(plans):
-        actions = [("simulate_netlist", dict(netlist=net, assertions=assertions)), ("render_schematic", {})]
+    if blocks:
+        parts = ["本地模块综合完成，已按题意独立仿真并出图。"]
+    for i, (net, params, summary) in enumerate(plans):
+        if len(plans) > 1:
+            trial["active_subtask_id"] = tasks[i]["id"]
+        if net is None:
+            built, _, _ = _execute_tool("build_seq_module", params, trial, theme, enforce_inventory=True)
+            if not built.get("ok"):
+                return None
+            net = dict(trial["draft_netlist"], title=f"74HC161 · {params['divisor']:g} 分频器")
+            params = dict(netlist=net, mode="seq", cycles=100, reset_cycles=1, assertions=[
+                dict(type="freq_div", output=params["output"], divisor=params["divisor"])])
+        else:
+            params = dict(params, netlist=net)
+        actions = [("simulate_netlist", params), ("render_schematic", {})]
         if len(plans) > 1:
             actions.append(("archive_subboard", dict(title=net["title"], subtask_id=tasks[i]["id"])))
         for name, args in actions:
@@ -18779,7 +18873,13 @@ def _run_agent_worker(
         health = _check_strata_health()
         if cancel_ev.is_set():
             raise RunCancelledError("已手动停止生成")
-        if not health.get("strata_ready"):
+        import design_blocks
+        local_candidate = (reasoning_effort == "auto" and not turn_attachments
+                           and not sess.get("messages") and not sess.get("archived_messages")
+                           and not sess.get("draft_netlist") and not sess.get("completed_boards")
+                           and not sess.get("session_failed_obligations") and not sess.get("netlist_rev")
+                           and bool(design_blocks.plans(user_message)))
+        if not health.get("strata_ready") and not local_candidate:
             if health.get("strata_status") == "workbench_only":
                 err_m = "当前处于「无模型纯工作台」模式（不连接大模型）。你可以在右侧「网表 JSON」页签直接导入/校验网表与出图，或在右上角「设置与参数」中切换回本地或云端大模型。"
             else:
@@ -18832,7 +18932,7 @@ def _run_agent_worker(
             # P2-03: 3-state turn intent classification (BUILD / ANALYZE_ONLY / AMBIGUOUS)
             is_analysis_or_derivation_only = bool(
                 re.search(
-                    r"(?:仅分析|只分析|只需分析|先分析|仅推导|只推导|只需推导|先推导|不要搭|别搭|不用搭|暂时不做电路|先不搭|先给出[^\n。；]{0,12}思路|仅选型|选型对比|做一下[^\n。；]{0,16}选型|比较[^\n。；]{0,16}方案|仅比较|纯理论|原理讲解)",
+                    r"(?:仅分析|只分析|只需分析|先分析|仅推导|只推导|只需推导|先推导|不要搭|(?<!分)别搭|不用搭|暂时不做电路|先不搭|先给出[^\n。；]{0,12}思路|仅选型|选型对比|做一下[^\n。；]{0,16}选型|比较[^\n。；]{0,16}方案|仅比较|纯理论|原理讲解)",
                     u_stripped,
                 )
                 and not re.search(r"(?:并(?:搭建|仿真|出图)|完成后(?:搭建|仿真|出图)|然后(?:搭建|仿真|出图))", u_stripped)
@@ -19119,7 +19219,7 @@ def _run_agent_worker(
                     )
                     st_analyze_only = bool(
                         re.search(
-                            r"(?:停止设计|取消设计|不用搭|不要搭|别搭|仅分析|只分析|只需分析|先分析|仅推导|只推导|先推导|暂时不做电路|先不搭|纯理论|原理讲解|只解释)",
+                            r"(?:停止设计|取消设计|不用搭|不要搭|(?<!分)别搭|仅分析|只分析|只需分析|先分析|仅推导|只推导|先推导|暂时不做电路|先不搭|纯理论|原理讲解|只解释)",
                             st_msg,
                         )
                         and not re.search(r"(?:并(?:搭建|仿真|出图)|完成后(?:搭建|仿真|出图)|然后(?:搭建|仿真|出图))", st_msg)
@@ -19698,13 +19798,39 @@ def _run_agent_worker(
                     delivery_status = "complete"
                     break
                 selector_commit = None
+            # Preserve independently verified sub-boards before the next model edit.
+            rev_now = sess.get("netlist_rev", 0)
+            if (round_idx > 1 and reasoning_effort == "auto" and rev_now
+                    and is_circuit_build_task and not had_draft_at_turn_start
+                    and rev_now == sess.get("spec_validated_rev") and not run.get("steer_order")
+                    and not turn_attachments and len(_get_session_subtasks(sess)) > 1):
+                with sess["lock"]:
+                    sub = _resolve_active_subtask(sess, sess.get("draft_netlist")) or {}
+                    if (sub.get("status") == "pending" and any(r.get("kind") == "block_contract"
+                            for r in sub.get("requirements", [])) and _evaluate_delivery_gate(
+                                sess, mode="archive", explicit_subtask_id=sub["id"])["delivery_complete"]):
+                        rendered, art, _ = _execute_tool("render_schematic", {}, sess, theme)
+                        if rendered.get("ok") and art:
+                            emit_sse("artifact", art)
+                        if rendered.get("ok") and not cancel_ev.is_set() and not run.get("steer_order"):
+                            saved, _, meta = _execute_tool("archive_subboard", dict(
+                                title=sub["title"], subtask_id=sub["id"]), sess, theme)
+                            if saved.get("ok"):
+                                emit_sse("board_archived", meta["board_archived"])
+                                transient_nudge = f"系统已核验并归档 {sub['title']}，草稿已清空，请继续未完成项。"
+                                transient_nudge_kind = "board_archived"
             stalled = ""
             if (reasoning_effort == "auto" and not turn_attachments and not run.get("steer_order")
                     and not is_qa_only_msg and not is_analysis_or_derivation_only and sess.get("draft_netlist")):
                 prior = history[:-1] if round_idx == 1 and is_pure_continue_msg else history
                 stalled = _stalled_draft_hint(sess, prior)
                 if stalled and last_repair_rev != sess.get("netlist_rev"):
-                    run["cooldown_tools"] = ["verify_logic", "lookup_chip", "get_netlist_state"]
+                    recent_tools = [m for m in prior if m.get("role") == "tool"][-3:]
+                    if len(recent_tools) == 3 and all(m.get("name") == "patch_netlist" for m in recent_tools):
+                        run["cooldown_tools"] = ["patch_netlist"]
+                        stalled += " 本轮暂停重复补丁，先读取当前驱动和引脚，核对反例后再改线。"
+                    else:
+                        run["cooldown_tools"] = ["verify_logic", "lookup_chip", "get_netlist_state"]
                     transient_nudge, transient_nudge_kind = stalled, "diagnose_stalled"
                     if sess.get("session_failed_obligations"):
                         emit_sse("notice", {"level": "warn", "message": stalled.split("。")[0] + "。正在检查输出驱动路径。"})
@@ -19743,6 +19869,8 @@ def _run_agent_worker(
                     delivery_status = "complete"
                     break
 
+            if not health.get("strata_ready") and local_candidate:
+                raise RuntimeError("本地综合未通过，模型未就绪。请核对器件库存（四位显示需 4 片 74HC48 和 4 只共阴数码管）或连接模型。")
             # Real-token + calibrated overhead baseline + non-assistant delta + hidden restored <think> overhang auto-compaction
             est_msg_tok = _estimate_messages_tokens(history)
             new_ext_msgs = [m for m in history[last_history_len_at_prompt:] if m.get("role") != "assistant"] if last_real_prompt_tok > 0 else []

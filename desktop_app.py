@@ -520,7 +520,20 @@ def main() -> int:
             import ssl
             import webview
             import msi_synth
+            import design_blocks
             import selector_synth
+            if "--check-designs" in sys.argv[1:]:
+                import xml.etree.ElementTree as ET
+                for tid in ("exp3", "exp7"):
+                    text = next(t["summary"] for t in app.prompts.LAB_TEMPLATES if t["id"] == tid)
+                    sess = app._new_session_fields()
+                    sess.update(initial_user_request=text, inventory_overrides={"__ALL_IC__": 4, "SEG7_CC": 4})
+                    app._sync_task_checklist(sess, text)
+                    batch = app._try_sop_design(sess, text, "light")
+                    if not batch or len(batch[0]["completed_boards"]) != 2:
+                        return 4
+                    for board in batch[0]["completed_boards"]:
+                        ET.fromstring(board["svg"])
             ctx = app._safe_ssl_context()
             runtime_config._safe_https_opener()
             if not ctx.check_hostname or ctx.verify_mode != ssl.CERT_REQUIRED:

@@ -1912,6 +1912,8 @@ def precheck_spec_assertions(
                 errors.append({"id": aid, "type": atype, "error": "cross_transition 的 require_only_on_trigger 必须是布尔值"})
 
         elif atype == "display_sequence":
+            if "output" in raw_a:
+                errors.append(dict(id=aid, type=atype, error="display_sequence 请用 displays 数组指定显示器，不能用 output"))
             if not available_displays:
                 errors.append({
                     "id": aid,
@@ -2175,6 +2177,8 @@ def precheck_spec_assertions(
             if not available_regs:
                 errors.append({"id": aid, "type": atype, "error": f"当前网表没有时序寄存器，无法使用 {atype} 时序断言"})
             elif atype == "period":
+                if "reg" in raw_a:
+                    errors.append(dict(id=aid, type=atype, error="period 仅验证全局寄存器周期，不接受 reg。局部范围请用 reg_range"))
                 raw_p = raw_a.get("expected")
                 if isinstance(raw_p, float) and not raw_p.is_integer() and raw_p > 0:
                     errors.append({

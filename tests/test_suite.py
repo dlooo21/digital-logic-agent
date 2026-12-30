@@ -18921,5 +18921,93 @@ class TestDesktopTLSStartup(unittest.TestCase):
             self.assertEqual(ctx.verify_mode, ssl.CERT_REQUIRED)
 
 
+class TestIndependentDesignBlocks(unittest.TestCase):
+    comb = ("1. 用 74HC00 与 74HC86 设计一位二进制全加器，通过仿真给出完整真值表并验证进位与和输出；"
+            "2. 利用三态缓冲器 74HC125、74HC126 分别搭建 2 选 1 数据选择器与 4 选 1 数据选择器，验证选通控制与三态隔离功能。")
+    clock = ("1. 使用 74HC191 等芯片设计 12 小时数字计时器，用七段数码管显示小时与分钟（范围 00:00–11:59，周期示意即可）。"
+             "2. 使用 74HC161 设计 2.5 分频电路。")
+
+    def session(self, text):
+        s = app._new_session_fields()
+        s.update(initial_user_request=text, inventory_overrides={"74HC48": 4})
+        app._sync_task_checklist(s, text)
+        return s
+
+    def test_complete_batches(self):
+        for text, ids in [(self.comb, ["block:adder", "block:selectors"]), (self.clock, ["block:timer", "freq_div:2.5"])]:
+            s = self.session(text)
+            changes, events, reply = app._try_sop_design(s, text, "light")
+            self.assertEqual(len(changes["completed_boards"]), 2)
+            for board, rid in zip(changes["completed_boards"], ids):
+                ET.fromstring(board["svg"])
+                self.assertIn(rid, board["archive_evidence"]["verified_requirement_ids"])
+            self.assertIn("系统自动核验事实卡", reply)
+            self.assertFalse(s["completed_boards"])
+
+    def test_guard_constraints_and_inventory(self):
+        import design_blocks
+        for extra in ("不要搭建", "，S0 为高位", "，不可拆板"):
+            self.assertFalse(design_blocks.plans(self.comb + extra))
+        s = self.session(self.comb)
+        s["inventory_overrides"]["74HC126"] = 0
+        self.assertIsNone(app._try_sop_design(s, self.comb, "light"))
+        self.assertFalse(s["completed_boards"])
+
+    def test_self_consistent_wrong_time(self):
+        import design_blocks
+        net, _, _ = design_blocks.timer()
+        for n in net["nets"]:
+            if n["name"] == "HOUR_CARRY":
+                n["nodes"].remove("U3.ENP")
+            if n["name"] == "VCC":
+                n["nodes"].append("U3.ENP")
+        s = self.session(self.clock)
+        res = app._execute_tool("simulate_netlist", dict(netlist=net, cycles=5, mode="seq",
+            assertions=[dict(type="display_sequence", expected=["0000", "0101"])]), s)[0]
+        self.assertEqual(res.get("code"), "REQUIREMENT_CONTRADICTED", str(res)[:200])
+        self.assertEqual(res["spec_check"]["status"], "SPEC_FAIL")
+        self.assertIn("0001", res["error"])
+        self.assertFalse(app._execute_tool("archive_subboard", dict(title="计时器", subtask_id="sub_1"), s)[0]["ok"])
+
+    def test_selector_bit_order_and_isolation(self):
+        import design_blocks
+        net, _, _ = design_blocks.selectors()
+        for n in net["nets"]:
+            n["nodes"] = [{"U4B.A": "U4C.A", "U4C.A": "U4B.A"}.get(p, p) for p in n["nodes"]]
+        self.assertIn("S1", design_blocks.verify("selectors", net))
+        net, _, _ = design_blocks.selectors()
+        for n in net["nets"]:
+            if "U4B.OE" in n["nodes"]:
+                n["nodes"].remove("U4B.OE")
+            if "U4A.OE" in n["nodes"]:
+                n["nodes"].append("U4B.OE")
+        self.assertTrue(design_blocks.verify("selectors", net))
+
+    def test_split_keeps_mandatory_second_board(self):
+        import design_blocks
+        for src, allowed in (("model", True), ("requirement", False)):
+            s = self.session(self.comb)
+            s["session_failed_obligations"] = [dict(type="truth_table_expr", source=src, elec_fp="prior",
+                assertion=dict(type="truth_table_expr", output="M2", expr="D0"), rev=1)]
+            net, params, _ = design_blocks.adder()
+            res = app._execute_tool("simulate_netlist", dict(netlist=net, **params), s)[0]
+            self.assertEqual(res["ok"], allowed, str(res)[:180])
+            self.assertFalse(app._evaluate_delivery_gate(s, mode="final")["delivery_complete"])
+
+    def test_repair_only_known_type(self):
+        import design_blocks
+        net, _, _ = design_blocks.adder()
+        for token, ok in (("truth_table_expr", True), ("bogus", False)):
+            bad = '[{"output":"SUM","expr":"A ^ B ^ Cin","type":"' + token + '}]'
+            res = app._execute_tool("simulate_netlist", dict(netlist=net, assertions=bad), app._new_session_fields())[0]
+            self.assertEqual(res["ok"], ok)
+
+    def test_invalid_target_fields(self):
+        import design_blocks
+        net, _, _ = design_blocks.timer()
+        for a in [dict(type="period", reg="U1", expected=10), dict(type="display_sequence", output="D4", expected=["0000"])]:
+            self.assertFalse(app._import_logic_verifier().precheck_spec_assertions(net, [a])["ok"])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
